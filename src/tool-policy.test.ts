@@ -72,6 +72,22 @@ describe("opt-in flags", () => {
     expect(listed({ INFOMANIAK_ENABLE_MAIL_SEND: "true" })).toContain("infomaniak_mail_send_draft");
   });
 
+  it("keeps the mail queue out of every flag: only a session with the queue key gets it", () => {
+    const all = { INFOMANIAK_TOOLSETS: "all", INFOMANIAK_ALLOW_WRITES: "true", INFOMANIAK_ALLOW_DANGEROUS: "true", INFOMANIAK_ENABLE_MAIL_SEND: "true" };
+    const queueTools = ["infomaniak_mail_queue_add", "infomaniak_mail_queue_list", "infomaniak_mail_queue_cancel"];
+    for (const name of queueTools) expect(listed(all)).not.toContain(name);
+    const policy = policyFromEnv({});
+    expect(policy.mailQueue).toBe(false);
+    expect(callRefusal("infomaniak_mail_queue_add", {}, policy)).toMatch(/queue key/);
+    const withQueue = { ...policy, mailQueue: true };
+    for (const name of queueTools) {
+      expect(isToolListed(name, withQueue)).toBe(true);
+      expect(callRefusal(name, {}, withQueue)).toBeNull();
+    }
+    // The queue key does not switch on direct sending.
+    expect(isToolListed("infomaniak_mail_send_draft", withQueue)).toBe(false);
+  });
+
   it("allows GET through the generic API tool but treats other methods as dangerous", () => {
     const policy = policyFromEnv({ INFOMANIAK_TOOLSETS: "api", INFOMANIAK_ALLOW_WRITES: "true" });
     expect(isToolListed("infomaniak_api_call", policy)).toBe(true);

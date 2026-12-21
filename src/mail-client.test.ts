@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { MailClient, draftPayloadFromApi, createHtmlBody, bodyHasSignature, pickSignature } from "./mail-client.js";
+import { MailApiError, MailClient, draftPayloadFromApi, createHtmlBody, bodyHasSignature, pickSignature } from "./mail-client.js";
 
 const API = "https://mail.example.com/api";
 const MANAGER = "https://manager.example.com/1";
@@ -152,6 +152,72 @@ describe("drafts", () => {
       identity_id: "3",
       action: "save",
     });
+  });
+
+  it("reads a draft fresh for the queue and sends exactly that state, not the cached copy", async () => {
+    const stored = {
+      uuid: "d-1",
+      subject: "In kMail geändert",
+      body: { type: "text/html", value: "<div><p>Neuer Text</p><p>Zeile <a href=\"https://a.example/x\">https://a.example/x</a></p></div>" },
+      to: [{ name: "Kundin", email: "Kundin@Example.com" }],
+      cc: null,
+      bcc: [{ name: "", email: "archiv@example.com" }],
+      identity_id: 3,
+      in_reply_to: null,
+      attachments: [{ uuid: "att-1", name: "rechnung.pdf", size: 1200 }],
+    };
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${MANAGER}/mail_hostings/7/mailboxes/info/signatures`]: () => ({
+        signatures: [{ id: 3, sender: "info@example.com", full_name: "Example AG", is_default: true }],
+      }),
+      [`POST ${API}/mail/uuid-1/draft`]: () => ({ uuid: "d-1", uid: "900" }),
+      [`GET ${API}/mail/uuid-1/draft/d-1`]: () => stored,
+      [`PUT ${API}/mail/uuid-1/draft/d-1`]: () => ({ uid: "901" }),
+    });
+    const c = client();
+    // The process cache now holds the first version of the draft.
+    await c.createDraft(undefined, { to: "alt@example.com", subject: "Alt", body: "Alter Text", signature: false });
+
+    const fetched = await c.fetchDraft("uuid-1", "d-1");
+    expect(fetched.snapshot).toEqual({
+      to: ["kundin@example.com"],
+      cc: [],
+      bcc: ["archiv@example.com"],
+      subject: "In kMail geändert",
+      text: "Neuer Text\n\nZeile https://a.example/x",
+      attachments: ["rechnung.pdf|1200"],
+      inReplyTo: null,
+    });
+
+    await c.sendFetchedDraft("uuid-1", "d-1", fetched);
+    const sent = JSON.parse(String(calls("PUT")[0][1].body));
+    expect(sent).toMatchObject({
+      action: "send",
+      delay: 0,
+      uuid: "d-1",
+      subject: "In kMail geändert",
+      to: [{ name: "Kundin", email: "Kundin@Example.com" }],
+      bcc: [{ name: "", email: "archiv@example.com" }],
+      attachments: ["att-1"],
+      identity_id: "3",
+      from: { name: "Example AG", email: "info@example.com" },
+    });
+    expect(sent.body).toContain("Neuer Text");
+    // The fetched state is not altered by sending.
+    expect((fetched.payload as { action: string }).action).toBe("save");
+  });
+
+  it("reports a missing draft with its status and never sends a draft it cannot read", async () => {
+    respondWith({
+      [`GET ${API}/mail/uuid-1/draft/odd`]: () => ({ subject: "x", to: "not-a-list" }),
+    });
+    const c = client();
+    const gone = await c.fetchDraft("uuid-1", "gone").catch((e: unknown) => e);
+    expect(gone).toBeInstanceOf(MailApiError);
+    expect((gone as MailApiError).status).toBe(404);
+    await expect(c.fetchDraft("uuid-1", "odd")).rejects.toThrow(/not sent/);
+    expect(calls("PUT")).toHaveLength(0);
   });
 
   it("never saves over a draft it cannot read completely", async () => {

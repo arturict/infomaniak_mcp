@@ -60,12 +60,16 @@ npm run build
 | `INFOMANIAK_ALLOW_WRITES` | `false` | Enable tools that change data (DNS records, kDrive uploads, moves, renames, deletions to trash, ...) |
 | `INFOMANIAK_ALLOW_DANGEROUS` | `false` | Together with `INFOMANIAK_ALLOW_WRITES`, enable dangerous tools (see below) |
 | `INFOMANIAK_ENABLE_MAIL_SEND` | `false` | Enable `infomaniak_mail_send_draft` |
+| `INFOMANIAK_MAIL_QUEUE_FILE` | - | Path of the mail queue file; setting it turns the mail queue on (see [Mail queue](#mail-queue)) |
+| `INFOMANIAK_MAIL_QUEUE_MAX_LATE_MINUTES` | `120` | An entry found this long after its planned time is held instead of sent |
+| `INFOMANIAK_MAIL_QUEUE_TIMEZONE` | `Europe/Zurich` | Time zone of the readable send time in tool results |
 | `INFOMANIAK_MAIL_TOKEN` | `INFOMANIAK_API_TOKEN` | Separate token for the mail tools, if the main token lacks `workspace:mail` |
 | `INFOMANIAK_MAIL_MAILBOX` | first mailbox | Default mailbox for mail tools, as email address or UUID |
 | `KDRIVE_ID` | - | Default kDrive ID; makes `drive_id` optional |
 | `KCHAT_HOST`, `KCHAT_TOKEN` | - | kChat host (e.g. `yourteam.kchat.infomaniak.com`) and token, for the `kchat` group |
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `MCP_AUTH_TOKEN` | - | Bearer token required on `/mcp` in HTTP mode |
+| `MCP_QUEUE_TOKEN` | - | Second bearer token for HTTP mode; a session opened with it also gets the mail queue tools. Required when the queue is on |
 | `MCP_ALLOW_NO_AUTH` | `false` | Start HTTP mode without `MCP_AUTH_TOKEN` (only behind a proxy that authenticates) |
 | `MCP_HOST` | `0.0.0.0` | HTTP bind address |
 | `MCP_PORT` / `PORT` | `3000` | HTTP port |
@@ -88,6 +92,10 @@ Every tool has an access class:
   `infomaniak_share_kdrive_file` (publishes a link), VPS and dedicated server
   reboot/shutdown, and `infomaniak_api_call` with a method other than GET.
 - **send**: `infomaniak_mail_send_draft`, needs `INFOMANIAK_ENABLE_MAIL_SEND=true`.
+- **queue**: the three `infomaniak_mail_queue_*` tools. They need
+  `INFOMANIAK_MAIL_QUEUE_FILE`, and over HTTP a session opened with
+  `MCP_QUEUE_TOKEN`. No other flag enables them, and the queue key does not
+  enable `infomaniak_mail_send_draft`.
 
 Disabled tools are not listed and are refused when called.
 
@@ -136,7 +144,9 @@ docker run -p 3000:3000 \
   infomaniak-mcp
 ```
 
-The image runs the HTTP transport as a non-root user on port 3000.
+The image runs the HTTP transport as a non-root user on port 3000. For the
+mail queue, mount a directory the user `node` (uid 1000) can write at `/data`
+and set `INFOMANIAK_MAIL_QUEUE_FILE=/data/mail-queue.json`.
 
 ## Client setup (HTTP)
 
@@ -196,6 +206,9 @@ low-risk in the `account`, `mail`, `drive` and `domain` groups.
 | `infomaniak_mail_mark_seen` | low-risk | Mark read or unread |
 | `infomaniak_mail_flag` | low-risk | Flag or unflag |
 | `infomaniak_mail_send_draft` | send | Send a draft |
+| `infomaniak_mail_queue_add` | queue | Queue a draft: the server sends it at `send_at` |
+| `infomaniak_mail_queue_list` | queue | Waiting, held and recently closed entries |
+| `infomaniak_mail_queue_cancel` | queue | Take a waiting or held entry out of the queue |
 
 Folders can be given by id, role (`INBOX`, `SENT`, `DRAFT`, `TRASH`,
 `ARCHIVE`, `SPAM`) or path. Draft attachments are passed as base64 content;
@@ -204,6 +217,33 @@ the server never reads local files.
 Draft updates and sends start from the draft as this server process saved
 it. For a draft created elsewhere or before a restart, the server reads it
 from the API and refuses to save it if any field cannot be read safely.
+
+#### Mail queue
+
+With `INFOMANIAK_MAIL_QUEUE_FILE` set, the server sends queued drafts itself
+at their planned time. No browser and no kMail schedule are involved, and the
+queue survives restarts.
+
+- `infomaniak_mail_queue_add` takes a draft and `send_at` (ISO 8601 with an
+  offset, such as `2027-01-11T09:00:00+01:00`; up to 180 days ahead, the
+  current time sends at once). The entry remembers the draft's recipients,
+  subject, text and attachments.
+- At the planned time the server reads the draft again, straight from the
+  API. If it is unchanged it is sent. A **deleted draft cancels** its entry,
+  so deleting the draft in kMail stops the mail. A **changed draft holds**
+  the entry until it is queued again, so nothing goes out that was edited
+  after it was queued.
+- Queueing a draft that already waits replaces its entry.
+- A failed try is repeated after 1, 5, 15 and 30 minutes, then the entry is
+  held. After a failed send request the server looks at the draft: gone means
+  it went out (the entry is marked sent with a note), still there means it
+  did not.
+- An entry found more than `INFOMANIAK_MAIL_QUEUE_MAX_LATE_MINUTES` after
+  its time (the server was off) is held, not sent late.
+
+Over HTTP the queue tools are listed only for a session opened with
+`MCP_QUEUE_TOKEN`. Give that key only to the clients that may cause mail to
+be sent; every other client keeps `MCP_AUTH_TOKEN` and can read and draft.
 
 ### drive
 

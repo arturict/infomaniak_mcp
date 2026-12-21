@@ -432,6 +432,20 @@ export const MailSendDraftSchema = MailDraftIdSchema.extend({
   delay_seconds: z.number().int().min(0).max(7 * 24 * 3600).default(0),
 });
 
+export const MailQueueAddSchema = MailDraftIdSchema.extend({
+  // An offset is required: "09:00" without one would mean a different hour on the server.
+  send_at: z.string().datetime({ offset: true }),
+});
+
+export const MailQueueListSchema = z.object({
+  status: z.enum(["queued", "sending", "sent", "held", "cancelled"]).optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+});
+
+export const MailQueueCancelSchema = z.object({
+  id: z.string().min(1),
+});
+
 export const MailMoveEmailsSchema = z.object({
   mailbox: MailboxSelector,
   folder: FolderSelector,

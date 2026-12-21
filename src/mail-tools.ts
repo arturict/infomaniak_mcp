@@ -1,5 +1,6 @@
 /**
- * MCP tools for reading and drafting e-mail through the Infomaniak Mail API.
+ * MCP tools for reading and drafting e-mail through the Infomaniak Mail API,
+ * and for the mail queue (mail-queue.ts) that sends drafts at a planned time.
  *
  * These are user-side tools (the token owner's own mailboxes). The
  * `infomaniak_*mailbox*` tools in server.ts manage mailboxes as an admin and
@@ -8,6 +9,7 @@
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { MailClient, type DraftAttachmentInput } from "./mail-client.js";
+import type { MailQueue } from "./mail-queue.js";
 import {
   ToolContent,
   MAX_BINARY_BYTES,
@@ -26,6 +28,9 @@ import {
   MailUpdateDraftSchema,
   MailDraftIdSchema,
   MailSendDraftSchema,
+  MailQueueAddSchema,
+  MailQueueListSchema,
+  MailQueueCancelSchema,
   MailMoveEmailsSchema,
   MailMarkSeenSchema,
   MailFlagSchema,
@@ -195,6 +200,41 @@ export const mailTools: Tool[] = [
     },
   },
   {
+    name: "infomaniak_mail_queue_add",
+    description:
+      "Queue a draft: this server sends it at send_at. Only queue a draft the mailbox owner approved for sending, with the time they asked for. " +
+      "The draft is read again at that time: deleting it cancels the entry, changing it holds the entry until it is queued again. " +
+      "Queueing a draft that already waits replaces its entry (new time, draft as it is now).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailbox,
+        draft_uuid: { type: "string" },
+        send_at: {
+          type: "string",
+          description: "When to send, ISO 8601 with an offset, e.g. 2027-01-11T09:00:00+01:00. The current time sends at once",
+        },
+      },
+      required: ["draft_uuid", "send_at"],
+    },
+  },
+  {
+    name: "infomaniak_mail_queue_list",
+    description: "List the mail queue: waiting, held and recently sent or cancelled entries, with the reason for a held or cancelled one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["queued", "sending", "sent", "held", "cancelled"], description: "Only entries in this state" },
+        limit: { type: "number", description: "Max closed entries (default 20)" },
+      },
+    },
+  },
+  {
+    name: "infomaniak_mail_queue_cancel",
+    description: "Take a waiting or held entry out of the mail queue. The draft stays in the mailbox.",
+    inputSchema: { type: "object", properties: { id: { type: "string", description: "Entry id from the queue list" } }, required: ["id"] },
+  },
+  {
     name: "infomaniak_mail_move_emails",
     description: "Move messages to another folder, for example to ARCHIVE or TRASH.",
     inputSchema: {
@@ -242,10 +282,16 @@ function decodeAttachments(input: { filename: string; content_base64: string; mi
   return decoded;
 }
 
+function requireQueue(queue: MailQueue | null | undefined): MailQueue {
+  if (!queue) throw new Error("The mail queue is not configured on this server (INFOMANIAK_MAIL_QUEUE_FILE)");
+  return queue;
+}
+
 export async function handleMailToolCall(
   mail: MailClient,
   name: string,
   args: Record<string, unknown> | undefined,
+  queue?: MailQueue | null,
 ): Promise<unknown> {
   switch (name) {
     case "infomaniak_mail_list_mailboxes":
@@ -331,6 +377,21 @@ export async function handleMailToolCall(
       const v = validate(MailSendDraftSchema, args);
       const mb = await mail.resolveMailbox(v.mailbox);
       return mail.sendDraft(mb.uuid, v.draft_uuid, v.delay_seconds);
+    }
+
+    case "infomaniak_mail_queue_add": {
+      const v = validate(MailQueueAddSchema, args);
+      return requireQueue(queue).add(v.mailbox, v.draft_uuid, v.send_at);
+    }
+
+    case "infomaniak_mail_queue_list": {
+      const v = validate(MailQueueListSchema, args ?? {});
+      return requireQueue(queue).list({ status: v.status, limit: v.limit });
+    }
+
+    case "infomaniak_mail_queue_cancel": {
+      const v = validate(MailQueueCancelSchema, args);
+      return requireQueue(queue).cancel(v.id);
     }
 
     case "infomaniak_mail_move_emails": {

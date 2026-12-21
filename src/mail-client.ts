@@ -142,6 +142,33 @@ export interface DraftAttachmentInput {
   content: Uint8Array;
 }
 
+/** A failed mail API request; `status` lets callers tell a missing draft from an outage. */
+export class MailApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "MailApiError";
+  }
+}
+
+/** What a queued draft looked like when it was read: enough to describe it and to notice a change. */
+export interface DraftSnapshot {
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  /** The body as plain text; cosmetic changes of the stored HTML do not alter it. */
+  text: string;
+  /** One entry per attachment: name and size where the API gives them, else its id. */
+  attachments: string[];
+  inReplyTo: string | null;
+}
+
+/** A draft read from the API together with the payload that sends exactly that state. */
+export interface FetchedDraft {
+  snapshot: DraftSnapshot;
+  payload: unknown;
+}
+
 export interface DraftInput {
   to: string;
   subject: string;
@@ -486,7 +513,7 @@ export class MailClient {
     });
     if (!response.ok) {
       const text = await response.text();
-      throw new Error(`Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`);
+      throw new MailApiError(`Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`, response.status);
     }
     return response;
   }
@@ -1047,6 +1074,50 @@ export class MailClient {
     const payload = await this.loadDraft(mailboxUuid, draftUuid);
     payload.action = "send";
     payload.delay = delaySeconds;
+    payload.uuid = draftUuid;
+    payload.resource = `/api/mail/${mailboxUuid}/draft/${draftUuid}`;
+    const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    this.draftsCache.delete(draftUuid);
+    return data;
+  }
+
+  /**
+   * The draft as it is stored at Infomaniak right now, never the copy cached
+   * by this process: a draft may have been edited in kMail since it was
+   * saved here. Throws MailApiError with status 404 when it no longer exists.
+   */
+  async fetchDraft(mailboxUuid: string, draftUuid: string): Promise<FetchedDraft> {
+    const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`);
+    const payload = draftPayloadFromApi(data, draftUuid, await this.draftSender(mailboxUuid, data));
+    if (!payload) throw new Error(`Draft ${draftUuid} could not be read safely, so it is not sent.`);
+    const emails = (list: Recipient[] | null) => (list ?? []).map((r) => r.email.trim().toLowerCase());
+    const raw = isRecord(data) && Array.isArray(data.attachments) ? data.attachments : [];
+    const attachments = raw.map((att: unknown, i: number) => {
+      if (isRecord(att) && typeof att.name === "string") return `${att.name}|${num(att.size) ?? ""}`;
+      return payload.attachments[i] ?? "";
+    });
+    return {
+      snapshot: {
+        to: emails(payload.to),
+        cc: emails(payload.cc),
+        bcc: emails(payload.bcc),
+        subject: payload.subject,
+        text: payload.mime_type === "text/plain" ? payload.body.trim() : htmlToText(payload.body),
+        attachments,
+        inReplyTo: payload.in_reply_to,
+      },
+      payload,
+    };
+  }
+
+  /** Send a draft exactly as fetchDraft returned it. */
+  async sendFetchedDraft(mailboxUuid: string, draftUuid: string, fetched: FetchedDraft): Promise<unknown> {
+    const payload = { ...(fetched.payload as DraftPayload) };
+    payload.action = "send";
+    payload.delay = 0;
     payload.uuid = draftUuid;
     payload.resource = `/api/mail/${mailboxUuid}/draft/${draftUuid}`;
     const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`, {
