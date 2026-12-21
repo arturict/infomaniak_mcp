@@ -150,14 +150,35 @@ export interface DraftAttachmentInput {
  */
 export class MailApiError extends Error {
   readonly refused: boolean;
-  constructor(message: string, readonly status: number) {
+  /** `code` is the error code of the API's error envelope, when there was one. */
+  constructor(message: string, readonly status: number, readonly code: string | null = null) {
     super(message);
     this.name = "MailApiError";
     this.refused = status >= 400 && status < 500 && status !== 408;
   }
+
+  /**
+   * The API said that this draft does not exist: 404 with the code
+   * `draft__not_found`, which is what it answers for a deleted draft and,
+   * a few seconds after sending, for a sent one (measured 2026-12-21). A 404
+   * for any other reason is not taken for a missing draft.
+   */
+  get draftNotFound(): boolean {
+    return this.status === 404 && this.code === "draft__not_found";
+  }
 }
 
-/** The draft GET itself answered 404: the draft was deleted or has been sent. */
+function errorCode(text: string): string | null {
+  try {
+    const json: unknown = JSON.parse(text);
+    const error = isRecord(json) ? json.error : null;
+    return isRecord(error) && typeof error.code === "string" ? error.code : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The draft GET itself answered "draft not found": the draft was deleted or has been sent. */
 export class DraftGoneError extends Error {
   constructor(draftUuid: string) {
     super(`Draft ${draftUuid} does not exist`);
@@ -533,7 +554,11 @@ export class MailClient {
     });
     if (!response.ok) {
       const text = await response.text();
-      throw new MailApiError(`Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`, response.status);
+      throw new MailApiError(
+        `Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`,
+        response.status,
+        errorCode(text),
+      );
     }
     return response;
   }
@@ -1115,8 +1140,8 @@ export class MailClient {
     try {
       data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`);
     } catch (error) {
-      // Only a 404 of this request means the draft is gone; a 404 of a later lookup does not.
-      if (error instanceof MailApiError && error.status === 404) throw new DraftGoneError(draftUuid);
+      // Only "draft not found" for this request means the draft is gone; a 404 of a later lookup does not.
+      if (error instanceof MailApiError && error.draftNotFound) throw new DraftGoneError(draftUuid);
       throw error;
     }
     // The API returns no sender, only identity_id. A draft without one is sent from the mailbox's
@@ -1134,6 +1159,7 @@ export class MailClient {
         throw new Error(`Draft ${draftUuid} has a quoted, forwarded or encrypted part this server cannot send faithfully; send it from kMail.`);
       }
       // kMail sends a scheduled draft itself; queueing it as well would send it twice.
+      // (`schedule_date` is the field the live draft GET returns; null when not scheduled.)
       if (data.schedule_date) {
         throw new Error(`Draft ${draftUuid} is already scheduled in kMail (${String(data.schedule_date)}); cancel that schedule first.`);
       }

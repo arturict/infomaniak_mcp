@@ -230,18 +230,24 @@ queue survives restarts.
   subject, text and attachments.
 - At the planned time the server reads the draft again, straight from the
   API. If it is unchanged it is sent. A **deleted draft cancels** its entry,
-  so deleting the draft in kMail stops the mail. A **changed draft holds**
+  so deleting the draft in kMail stops the mail (the API then answers 404
+  with the code `draft__not_found`; a 404 for any other reason counts as a
+  failed read). A **changed draft holds**
   the entry until it is queued again, so nothing goes out that was edited
   after it was queued.
 - Queueing a draft that already waits replaces its entry.
 - Reading the draft failed, or the API refused the send (a 4xx answer): the
   try is repeated after 1, 5, 15 and 30 minutes, then the entry is held.
 - A send request without a clear answer (timeout, broken connection, 5xx) is
-  **never repeated**, so no mail goes out twice. The server looks at the
-  draft: gone means it went out (marked sent, with a note), still there
-  means the entry is held until someone has looked at the Sent folder. The
-  same applies to an entry that was being sent when the server stopped.
-- A draft sent through the queue cannot be queued again.
+  **never repeated**, so no mail goes out twice. The entry stays `sending`
+  and the server looks at the draft 15 seconds later, because the API still
+  returns a sent draft for a few seconds: gone means it went out (marked
+  sent, with a note), still there means it most likely did not (held, marked
+  `uncertain`). The same applies to an entry that was being sent when the
+  server stopped.
+- A draft sent through the queue cannot be queued again, and neither can a
+  draft whose entry is `uncertain`: after a look at the Sent folder, make a
+  new draft and queue that one.
 - An entry found more than `INFOMANIAK_MAIL_QUEUE_MAX_LATE_MINUTES` after
   its time (the server was off) is held, not sent late.
 - A held entry is not reported anywhere by itself: look at
@@ -256,7 +262,13 @@ queue survives restarts.
 - One process owns the queue file (`<file>.lock`, created exclusively and
   renewed every 15 seconds). A second process on the same file neither sends
   nor accepts changes; it takes over when the first stops, or 90 seconds
-  after it died. A process that lost the file writes and sends nothing.
+  after it died. A process checks that it still owns the file before every
+  write and every send. Run one server per queue file; the lock is a guard
+  against an accident, not a way to share a queue.
+- The queue sends only while the server runs. In stdio mode that is only
+  while a client keeps the process open, so use HTTP mode for a queue.
+- On a stop (SIGTERM) the send in progress is finished and no further one
+  is started.
 
 Over HTTP the queue tools are listed only for a session opened with
 `MCP_QUEUE_TOKEN`. Give that key only to the clients that may cause mail to

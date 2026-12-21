@@ -217,7 +217,17 @@ describe("drafts", () => {
       [`GET ${API}/mail/uuid-1/draft/odd`]: () => ({ subject: "x", to: "not-a-list" }),
     });
     const c = client();
+    // What the live API answers for a deleted or sent draft.
+    const notFound = () => Response.json({ result: "error", error: { code: "draft__not_found", description: "Draft not found" } }, { status: 404 });
+    mockFetch.mockResolvedValueOnce(notFound());
     await expect(c.fetchDraft("uuid-1", "gone")).rejects.toBeInstanceOf(DraftGoneError);
+    // A 404 for another reason (gateway, mailbox route) does not say the draft is gone.
+    mockFetch.mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    const other = await c.fetchDraft("uuid-1", "gone").catch((e: unknown) => e);
+    expect(other).toBeInstanceOf(MailApiError);
+    expect(other).not.toBeInstanceOf(DraftGoneError);
+    mockFetch.mockResolvedValueOnce(Response.json({ result: "error", error: { code: "mailbox__not_found" } }, { status: 404 }));
+    expect(await c.fetchDraft("uuid-1", "gone").catch((e: unknown) => e)).not.toBeInstanceOf(DraftGoneError);
     await expect(c.fetchDraft("uuid-1", "odd")).rejects.toThrow(/not sent/);
     expect(calls("PUT")).toHaveLength(0);
   });

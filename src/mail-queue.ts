@@ -20,7 +20,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dirname } from "node:path";
 import { DraftGoneError, MailApiError, type DraftSnapshot, type FetchedDraft } from "./mail-client.js";
@@ -51,6 +51,12 @@ export interface QueueEntry {
   /** Why the entry is held or cancelled, or a remark on a send that could not be confirmed. */
   note: string | null;
   last_error: string | null;
+  /**
+   * Set when a send of this entry got no clear answer or was cut off and the
+   * draft was still there afterwards. The mail most likely did not go out,
+   * but this draft is never sent from the queue again.
+   */
+  uncertain?: boolean;
 }
 
 /** The part of MailClient the queue needs. */
@@ -71,6 +77,8 @@ export interface MailQueueOptions {
   retryDelaysMinutes?: number[];
   /** Time zone for the readable send time in tool results (default Europe/Zurich). */
   timeZone?: string;
+  /** Wait after a send without a clear answer before the draft is looked at (default 15). */
+  settleSeconds?: number;
   log?: (message: string) => void;
 }
 
@@ -81,6 +89,12 @@ const MAX_AHEAD_MS = 180 * 24 * 60 * MINUTE;
 const MAX_CLOSED_ENTRIES = 500;
 /** A lock whose heartbeat is older than this belongs to a process that died. */
 const LOCK_STALE_MS = 90_000;
+/**
+ * The API still returns a sent draft for a moment (measured: present right
+ * after the send, gone 3 seconds later), so a draft is looked at only this
+ * long after a send that got no clear answer.
+ */
+const SETTLE_SECONDS = 15;
 /** Looks at the draft of an entry cut off while sending before giving up. */
 const MAX_RECONCILE_TRIES = 10;
 const OPEN: readonly QueueStatus[] = ["queued", "sending", "held"];
@@ -122,12 +136,16 @@ export class MailQueue {
   private readonly maxLateMs: number;
   private readonly retryDelaysMs: number[];
   private readonly timeZone: string;
+  private readonly settleMs: number;
   private readonly log: (message: string) => void;
   private readonly lockFile: string;
   private readonly lockId = randomUUID();
   private locked = false;
   /** Counts loads from disk; an operation that waited on the API checks that the entries are still the same objects. */
   private generation = 0;
+  /** Counts the changes of each entry in this process, for the same check. */
+  private readonly revision = new WeakMap<QueueEntry, number>();
+  private stopping = false;
   private entries: QueueEntry[] = [];
   private ticking: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -140,6 +158,7 @@ export class MailQueue {
     this.maxLateMs = (options.maxLateMinutes ?? 120) * MINUTE;
     this.retryDelaysMs = (options.retryDelaysMinutes ?? [1, 5, 15, 30]).map((m) => m * MINUTE);
     this.timeZone = options.timeZone ?? "Europe/Zurich";
+    this.settleMs = (options.settleSeconds ?? SETTLE_SECONDS) * 1000;
     this.log = options.log ?? ((m) => console.error(m));
     this.lockFile = `${this.file}.lock`;
     // Both fail at start: an unknown time zone, and a queue file that cannot be read
@@ -210,12 +229,14 @@ export class MailQueue {
         // Unreadable: treat as not ours to remove.
       }
       if (moved !== owner) {
-        // Another process took the lock in between and this was its fresh one: give it back.
+        // Another process took the lock in between and this was its fresh one: give it back,
+        // unless a third one has created a lock meanwhile (a link never replaces a file).
         try {
-          renameSync(aside, this.lockFile);
+          linkSync(aside, this.lockFile);
         } catch {
-          // It will notice the missing lock and stop; the next try sorts it out.
+          // Its owner will notice the missing lock and stop; the next try sorts it out.
         }
+        rmSync(aside, { force: true });
         return false;
       }
       rmSync(aside, { force: true });
@@ -224,8 +245,10 @@ export class MailQueue {
       let fd: number;
       try {
         fd = openSync(this.lockFile, "wx", 0o600);
-      } catch {
-        return false;
+      } catch (error) {
+        // Another process was faster. Anything else (directory not writable, disk full) is not "taken".
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw new Error(`The mail queue cannot create its lock file ${this.lockFile}: ${message(error)}`);
       }
       writeAndSync(fd, this.lockId);
     }
@@ -269,6 +292,17 @@ export class MailQueue {
     const tmp = `${this.file}.${this.lockId}.tmp`;
     writeAndSync(openSync(tmp, "w", 0o600), JSON.stringify({ version: 1, entries }, null, 1));
     renameSync(tmp, this.file);
+    // The rename itself is on disk only once the directory is.
+    try {
+      const fd = openSync(dirname(this.file), "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // Not every file system lets a directory be synced.
+    }
   }
 
   /** Write a queue state to disk. A process that no longer owns the file writes nothing. */
@@ -309,6 +343,7 @@ export class MailQueue {
     const entries = this.pruned(this.entries.map((e) => (e === entry ? next : e)));
     this.write(entries);
     Object.assign(entry, next);
+    this.revision.set(entry, (this.revision.get(entry) ?? 0) + 1);
     this.entries = entries.map((e) => (e === next ? entry : e));
   }
 
@@ -337,6 +372,7 @@ export class MailQueue {
       next_attempt_at: entry.next_attempt_at,
       note: entry.note,
       last_error: entry.last_error,
+      ...(entry.uncertain ? { uncertain: true } : {}),
     };
   }
 
@@ -384,6 +420,12 @@ export class MailQueue {
     // A sent draft leaves the Drafts folder; one that is still readable was not confirmed. Never send it again from here.
     const sent = same.find((e) => e.status === "sent");
     if (sent) throw new Error(`This draft was already sent through the queue (entry ${sent.id}, ${sent.sent_at}); check the Sent folder`);
+    const unsure = same.find((e) => e.uncertain);
+    if (unsure) {
+      throw new Error(
+        `A send of this draft got no clear answer (entry ${unsure.id}). Check the Sent folder; if the mail did not go out, make a new draft and queue that one`,
+      );
+    }
     const existing = same.find((e) => OPEN.includes(e.status));
     if (existing) {
       if (existing.status === "sending") throw new Error("This draft is being sent right now");
@@ -438,6 +480,7 @@ export class MailQueue {
 
   start(intervalSeconds = 20): void {
     if (this.timer) return;
+    this.stopping = false;
     const run = () => {
       this.tick().catch((error) => this.log(`mail queue: tick failed: ${message(error)}`));
     };
@@ -450,6 +493,8 @@ export class MailQueue {
 
   /** Stop sending, let a send in progress finish (a few seconds at most) and give the queue file up. */
   async stop(): Promise<void> {
+    // A running tick finishes the send it is in and starts no further one.
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     if (this.ticking) {
@@ -478,10 +523,10 @@ export class MailQueue {
 
   private async runTick(): Promise<void> {
     // Without the lock this process sends nothing.
-    if (!this.tryLock()) return;
-    // "sending" exists only inside a tick, so one found here was cut off by a stop.
+    if (this.stopping || !this.tryLock()) return;
+    // An entry is "sending" here when its send got no clear answer or was cut off by a stop.
     for (const entry of this.entries.filter((e) => e.status === "sending")) {
-      if (!this.entries.includes(entry)) return;
+      if (this.stopping || !this.entries.includes(entry)) return;
       await this.reconcile(entry);
     }
     const now = this.now();
@@ -496,37 +541,51 @@ export class MailQueue {
     const generation = this.generation;
     for (const entry of due) {
       // Lost and retaken in between means the entries were read again: start over on the next tick.
-      if (!this.tryLock() || this.generation !== generation) return;
+      if (this.stopping || !this.tryLock() || this.generation !== generation) return;
       await this.process(entry);
     }
   }
 
   /**
-   * The server stopped while this entry was being sent. A gone draft went
-   * out. A draft that is still there most likely did not, but the request may
-   * have been on its way, so it is held for a look at Sent, not sent again.
+   * A send of this entry got no clear answer, or the server stopped while it
+   * was being sent. It is never sent again. A gone draft went out. A draft
+   * that is still there most likely did not, so the entry is held, and the
+   * draft cannot be queued again.
    */
   private async reconcile(entry: QueueEntry): Promise<void> {
+    // The API returns a sent draft for a few more seconds: look only after that.
+    if (this.now() - Date.parse(entry.updated_at) < this.settleMs) return;
+    const revision = this.revision.get(entry) ?? 0;
+    const generation = this.generation;
+    let gone = false;
     try {
       await this.mail.fetchDraft(entry.mailbox_uuid, entry.draft_uuid);
     } catch (error) {
-      if (isGone(error)) {
-        this.touch(entry, {
-          status: "sent",
-          sent_at: this.iso(),
-          note: "the server stopped while sending and the draft is gone; check the Sent folder",
-        });
-        this.log(`mail queue: ${entry.id} treated as sent after a restart`);
+      if (this.generation !== generation || (this.revision.get(entry) ?? 0) !== revision) return;
+      if (!isGone(error)) {
+        const failures = entry.failures + 1;
+        this.touch(entry, { failures, last_error: message(error) });
+        if (failures >= MAX_RECONCILE_TRIES) {
+          this.touch(entry, { uncertain: true });
+          this.hold(entry, "sending got no clear answer or was cut off, and the draft could not be checked afterwards. Check the Sent folder; to send it after all, make a new draft and queue that");
+        }
         return;
       }
-      const failures = entry.failures + 1;
-      this.touch(entry, { failures, last_error: message(error) });
-      if (failures >= MAX_RECONCILE_TRIES) {
-        this.hold(entry, "the server stopped while sending and the draft could not be checked; check the Sent folder before queueing it again");
-      }
+      gone = true;
+    }
+    if (this.generation !== generation || (this.revision.get(entry) ?? 0) !== revision) return;
+    if (gone) {
+      this.touch(entry, {
+        status: "sent",
+        sent_at: this.iso(),
+        next_attempt_at: null,
+        note: "sending got no clear answer or was cut off, and the draft is gone, so it went out; check the Sent folder",
+      });
+      this.log(`mail queue: ${entry.id} treated as sent, draft gone after an unclear send`);
       return;
     }
-    this.hold(entry, "the server stopped while sending; the draft is still there, so it most likely did not go out. Check the Sent folder, then queue it again");
+    this.touch(entry, { uncertain: true });
+    this.hold(entry, "sending got no clear answer or was cut off; the draft is still there, so it most likely did not go out. Check the Sent folder; to send it after all, make a new draft and queue that");
   }
 
   private hold(entry: QueueEntry, note: string): void {
@@ -563,10 +622,10 @@ export class MailQueue {
       return;
     }
 
-    const seen = entry.updated_at;
+    const revision = this.revision.get(entry) ?? 0;
     const generation = this.generation;
     // True when nothing touched the entry while this method waited for the API.
-    const untouched = () => this.generation === generation && entry.updated_at === seen;
+    const untouched = () => this.generation === generation && (this.revision.get(entry) ?? 0) === revision && !this.stopping;
     let fetched: FetchedDraft;
     try {
       fetched = await this.mail.fetchDraft(entry.mailbox_uuid, entry.draft_uuid);
@@ -599,7 +658,7 @@ export class MailQueue {
     } catch (error) {
       // The API said no: nothing was sent. Only this case is tried again.
       if (wasRefused(error)) {
-        if (error instanceof MailApiError && error.status === 404) {
+        if (error instanceof MailApiError && error.draftNotFound) {
           this.touch(entry, { status: "cancelled", note: "the draft no longer exists (deleted, or sent from kMail)", next_attempt_at: null });
           this.log(`mail queue: ${entry.id} cancelled, draft gone`);
         } else {
@@ -607,25 +666,10 @@ export class MailQueue {
         }
         return;
       }
-      // No clear answer (timeout, broken connection, server error): it may have gone out.
-      // A sent draft leaves the Drafts folder, so a gone draft means sent. Never try again.
-      this.touch(entry, { last_error: message(error) });
-      try {
-        await this.mail.fetchDraft(entry.mailbox_uuid, entry.draft_uuid);
-      } catch (check) {
-        if (isGone(check)) {
-          this.touch(entry, {
-            status: "sent",
-            sent_at: this.iso(),
-            note: "the send request got no clear answer but the draft is gone; check the Sent folder",
-          });
-          this.log(`mail queue: ${entry.id} treated as sent, draft gone after an unclear request`);
-        } else {
-          this.hold(entry, "the send request got no clear answer and the draft could not be checked afterwards; check the Sent folder before queueing it again");
-        }
-        return;
-      }
-      this.hold(entry, "the send request got no clear answer; the draft is still there, but it may yet go out. Check the Sent folder before queueing it again");
+      // No clear answer (timeout, broken connection, server error): it may have gone out, so it is
+      // never tried again. The entry stays "sending"; a later tick looks at the draft (see reconcile).
+      this.touch(entry, { last_error: message(error), note: "the send request got no clear answer; the draft is checked shortly" });
+      this.log(`mail queue: ${entry.id} got no clear answer to the send: ${message(error)}`);
       return;
     }
     this.touch(entry, { status: "sent", sent_at: this.iso(), next_attempt_at: null, note: null });
