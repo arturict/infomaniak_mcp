@@ -98,7 +98,7 @@ export function createHttpApp(createServer: (access: SessionAccess) => Server, o
   if (options.queueToken && !options.authToken) {
     throw new Error("MCP_QUEUE_TOKEN needs MCP_AUTH_TOKEN: without authentication every client would get the mail queue");
   }
-  if (options.queueToken && options.queueToken === options.authToken) {
+  if (options.queueToken && options.queueToken.trim() === options.authToken?.trim()) {
     throw new Error("MCP_QUEUE_TOKEN must differ from MCP_AUTH_TOKEN");
   }
 

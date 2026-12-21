@@ -57,7 +57,18 @@ describe("MCP server with the default policy", () => {
 
 describe("mail queue tools", () => {
   const draft = {
-    snapshot: { to: ["kundin@example.ch"], cc: [], bcc: [], subject: "Hallo", text: "Guten Tag", attachments: [], inReplyTo: null },
+    snapshot: {
+      to: ["kundin@example.ch"],
+      cc: [],
+      bcc: [],
+      subject: "Hallo",
+      text: "Guten Tag",
+      attachments: [],
+      inReplyTo: null,
+      from: "artur@example.ch#3",
+      replyTo: "artur@example.ch",
+      links: [],
+    },
     payload: {},
   };
 

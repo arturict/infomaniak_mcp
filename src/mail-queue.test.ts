@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MailApiError, type DraftSnapshot, type FetchedDraft } from "./mail-client.js";
+import { DraftGoneError, MailApiError, type DraftSnapshot, type FetchedDraft } from "./mail-client.js";
 import { MailQueue, draftFingerprint, type QueueMail } from "./mail-queue.js";
 
 const MB = "mb-1";
@@ -10,7 +10,19 @@ const T0 = Date.parse("2027-01-11T07:00:00Z");
 const MIN = 60_000;
 
 function snapshot(over: Partial<DraftSnapshot> = {}): DraftSnapshot {
-  return { to: ["kundin@example.ch"], cc: [], bcc: [], subject: "Hallo", text: "Guten Tag", attachments: [], inReplyTo: null, ...over };
+  return {
+    to: ["kundin@example.ch"],
+    cc: [],
+    bcc: [],
+    subject: "Hallo",
+    text: "Guten Tag",
+    attachments: [],
+    inReplyTo: null,
+    from: "artur@example.ch#3",
+    replyTo: "artur@example.ch",
+    links: [],
+    ...over,
+  };
 }
 
 /** A mailbox with drafts; sending removes the draft, as the real API does. */
@@ -30,7 +42,7 @@ class FakeMail implements QueueMail {
     this.onFetch?.();
     if (this.fetchError) throw this.fetchError;
     const draft = this.drafts.get(uuid);
-    if (!draft) throw new MailApiError("Mail API request failed: 404 Not Found", 404);
+    if (!draft) throw new DraftGoneError(uuid);
     return { snapshot: { ...draft }, payload: { ...draft } };
   }
 
@@ -50,8 +62,12 @@ let file: string;
 let mail: FakeMail;
 let clock: number;
 
+const open: MailQueue[] = [];
+
 function queue(options: { maxLateMinutes?: number; retryDelaysMinutes?: number[] } = {}) {
-  return new MailQueue({ file, mail, now: () => clock, log: () => {}, ...options });
+  const q = new MailQueue({ file, mail, now: () => clock, log: () => {}, ...options });
+  open.push(q);
+  return q;
 }
 
 beforeEach(() => {
@@ -62,7 +78,9 @@ beforeEach(() => {
   clock = T0;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(open.splice(0).map((q) => q.stop()));
+  chmodSync(dir, 0o700);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -110,7 +128,9 @@ describe("queueing", () => {
   });
 
   it("survives a restart", async () => {
-    await queue().add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    const first = queue();
+    await first.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    await first.stop();
     const again = queue();
     expect(again.list().entries.map((e) => e.subject)).toEqual(["Hallo"]);
     clock = Date.parse("2027-01-11T08:00:10Z");
@@ -220,10 +240,10 @@ describe("sending", () => {
     expect(q.list({ status: "sent" }).entries[0].failures).toBe(1);
   });
 
-  it("retries a failed send when the draft is still there", async () => {
+  it("tries again only when the API refused the send", async () => {
     const q = queue();
     await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
-    mail.sendError = { error: new MailApiError("Mail API request failed: 500", 500), afterSending: false };
+    mail.sendError = { error: new MailApiError("Mail API request failed: 429 Too Many Requests", 429), afterSending: false };
     clock = Date.parse("2027-01-11T08:00:00Z");
     await q.tick();
     expect(q.list().entries[0]).toMatchObject({ status: "queued", failures: 1 });
@@ -232,7 +252,27 @@ describe("sending", () => {
     expect(mail.sent).toHaveLength(1);
   });
 
-  it("does not send twice when the request failed but the mail went out", async () => {
+  it.each([
+    ["a timeout", new Error("The operation was aborted due to timeout")],
+    ["a server error", new MailApiError("Mail API request failed: 502 Bad Gateway", 502)],
+    ["a request timeout status", new MailApiError("Mail API request failed: 408", 408)],
+    ["a broken answer", new SyntaxError("Unexpected end of JSON input")],
+  ])("never tries again after %s, even though the draft is still there", async (_what, error) => {
+    const q = queue();
+    await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    mail.sendError = { error, afterSending: false };
+    clock = Date.parse("2027-01-11T08:00:00Z");
+    await q.tick();
+    clock += 60 * MIN;
+    await q.tick();
+    expect(mail.sent).toHaveLength(0);
+    const entry = q.list().entries[0];
+    expect(entry.status).toBe("held");
+    expect(entry.note).toMatch(/no clear answer; the draft is still there/);
+    expect(entry.last_error).toBeTruthy();
+  });
+
+  it("marks the entry sent when the request got no clear answer but the mail went out", async () => {
     const q = queue();
     await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
     mail.sendError = { error: new Error("The operation was aborted due to timeout"), afterSending: true };
@@ -244,6 +284,40 @@ describe("sending", () => {
     const entry = q.list({ status: "sent" }).entries[0];
     expect(entry.note).toMatch(/draft is gone; check the Sent folder/);
     expect(entry.last_error).toMatch(/timeout/);
+  });
+
+  it("cancels when the send is refused because the draft vanished in between", async () => {
+    const q = queue();
+    await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    mail.sendError = { error: new MailApiError("Mail API request failed: 404 Not Found", 404), afterSending: false };
+    clock = Date.parse("2027-01-11T08:00:00Z");
+    await q.tick();
+    expect(q.list({ status: "cancelled" }).entries[0].note).toMatch(/no longer exists/);
+    expect(mail.sent).toHaveLength(0);
+  });
+
+  it("does not take a 404 of another lookup for a deleted draft", async () => {
+    const q = queue();
+    await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    mail.fetchError = new MailApiError("Mail API request failed: 404 Not Found (signatures)", 404);
+    clock = Date.parse("2027-01-11T08:00:00Z");
+    await q.tick();
+    expect(q.list().entries[0]).toMatchObject({ status: "queued", failures: 1 });
+    mail.fetchError = null;
+    clock += MIN;
+    await q.tick();
+    expect(mail.sent).toHaveLength(1);
+  });
+
+  it("refuses to queue a draft that was already sent through the queue", async () => {
+    const q = queue();
+    await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    clock = Date.parse("2027-01-11T08:00:00Z");
+    await q.tick();
+    mail.drafts.set("d-1", snapshot());
+    await expect(q.add(undefined, "d-1", new Date(clock).toISOString())).rejects.toThrow(/already sent through the queue/);
+    await q.tick();
+    expect(mail.sent).toHaveLength(1);
   });
 
   it("holds when a failed send cannot be checked", async () => {
@@ -265,22 +339,49 @@ describe("sending", () => {
     expect(q.list().entries[0].note).toMatch(/could not be checked/);
   });
 
-  it("after a stop during sending, looks at the draft: gone means sent, present means queued", async () => {
+  /** A queue file as a process leaves it when it dies while sending. */
+  async function cutOffWhileSending() {
     const q = queue();
     const a = await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
     mail.drafts.set("d-2", snapshot({ subject: "Zweite" }));
     const b = await q.add(undefined, "d-2", "2027-01-11T09:00:00+01:00");
+    await q.stop();
     const stored = JSON.parse(readFileSync(file, "utf8"));
     for (const e of stored.entries) e.status = "sending";
     writeFileSync(file, JSON.stringify(stored));
-    mail.drafts.delete("d-1");
     clock = Date.parse("2027-01-11T08:00:20Z");
+    return { a, b };
+  }
+
+  it("after a stop during sending, a gone draft counts as sent and a present one is held, never sent again", async () => {
+    const { a, b } = await cutOffWhileSending();
+    mail.drafts.delete("d-1");
     const restarted = queue();
     await restarted.tick();
-    const closed = restarted.list({ status: "sent" }).entries;
-    expect(closed.find((e) => e.id === a.id)?.note).toMatch(/server stopped while sending/);
-    expect(closed.find((e) => e.id === b.id)?.note).toBeNull();
-    expect(mail.sent.map((s) => s.uuid)).toEqual(["d-2"]);
+    await restarted.tick();
+    expect(restarted.list({ status: "sent" }).entries.find((e) => e.id === a.id)?.note).toMatch(/server stopped while sending and the draft is gone/);
+    const held = restarted.list({ status: "held" }).entries.find((e) => e.id === b.id);
+    expect(held?.note).toMatch(/most likely did not go out/);
+    expect(mail.sent).toHaveLength(0);
+    // After a look at Sent it can be queued again.
+    const again = await restarted.add(undefined, "d-2", new Date(clock).toISOString());
+    expect(again).toMatchObject({ id: b.id, status: "queued", replaced: true });
+  });
+
+  it("gives up checking a cut-off entry after a while instead of staying stuck", async () => {
+    await cutOffWhileSending();
+    mail.fetchError = new MailApiError("Mail API request failed: 503", 503);
+    const restarted = queue();
+    for (let i = 0; i < 9; i++) {
+      await restarted.tick();
+      clock += 20_000;
+    }
+    expect(restarted.list({ status: "sending" }).entries).toHaveLength(2);
+    await restarted.tick();
+    const held = restarted.list({ status: "held" }).entries;
+    expect(held).toHaveLength(2);
+    expect(held[0].note).toMatch(/could not be checked/);
+    expect(mail.sent).toHaveLength(0);
   });
 
   it("sends due entries in order of their time and keeps later ones", async () => {
@@ -301,6 +402,78 @@ describe("sending", () => {
     await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
     clock = Date.parse("2027-01-11T08:00:10Z");
     await Promise.all([q.tick(), q.tick(), q.tick()]);
+    expect(mail.sent).toHaveLength(1);
+  });
+});
+
+describe("one owner of the queue file", () => {
+  it("lets a second process neither send nor change the queue while the first lives", async () => {
+    const first = queue();
+    await first.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    const second = queue();
+    clock = Date.parse("2027-01-11T08:00:10Z");
+    await second.tick();
+    expect(mail.sent).toHaveLength(0);
+    expect(() => second.list()).toThrow(/held by another server process/);
+    await expect(second.add(undefined, "d-1", "2027-01-11T10:00:00+01:00")).rejects.toThrow(/held by another/);
+    await first.tick();
+    await second.tick();
+    expect(mail.sent).toHaveLength(1);
+  });
+
+  it("takes over after a clean stop and reads what the first process left", async () => {
+    const first = queue();
+    const second = queue();
+    const entry = await first.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    await first.stop();
+    expect(second.list().entries.map((e) => e.id)).toEqual([entry.id]);
+    clock = Date.parse("2027-01-11T08:00:10Z");
+    await second.tick();
+    expect(mail.sent).toHaveLength(1);
+    // The first process has lost the file and stays out.
+    await first.tick();
+    expect(() => first.list()).toThrow(/held by another/);
+    expect(mail.sent).toHaveLength(1);
+  });
+
+  it("takes over from a process that died once its heartbeat is old", async () => {
+    const dead = queue();
+    await dead.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    const second = queue();
+    expect(() => second.list()).toThrow(/held by another/);
+    const old = new Date(Date.now() - 5 * MIN);
+    utimesSync(`${file}.lock`, old, old);
+    expect(second.list().entries).toHaveLength(1);
+  });
+});
+
+describe("a failed write", () => {
+  it("does not cancel in memory what the file still has queued", async () => {
+    const q = queue();
+    const entry = await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    chmodSync(dir, 0o500);
+    expect(() => q.cancel(entry.id)).toThrow();
+    chmodSync(dir, 0o700);
+    // Memory and file agree: still queued, and it can be cancelled properly now.
+    expect(q.list().entries[0].status).toBe("queued");
+    expect(JSON.parse(readFileSync(file, "utf8")).entries[0].status).toBe("queued");
+    expect(q.cancel(entry.id).status).toBe("cancelled");
+  });
+
+  it("does not accept an entry it could not store, and sends nothing it could not mark as sending", async () => {
+    const q = queue();
+    chmodSync(dir, 0o500);
+    await expect(q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00")).rejects.toThrow();
+    chmodSync(dir, 0o700);
+    expect(q.list().entries).toHaveLength(0);
+
+    await q.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    clock = Date.parse("2027-01-11T08:00:10Z");
+    chmodSync(dir, 0o500);
+    await expect(q.tick()).rejects.toThrow();
+    expect(mail.sent).toHaveLength(0);
+    chmodSync(dir, 0o700);
+    await q.tick();
     expect(mail.sent).toHaveLength(1);
   });
 });
@@ -350,5 +523,8 @@ describe("draftFingerprint", () => {
     expect(draftFingerprint(snapshot())).toBe(base);
     expect(draftFingerprint(snapshot({ cc: ["x@example.ch"] }))).not.toBe(base);
     expect(draftFingerprint(snapshot({ inReplyTo: "<a@b>" }))).not.toBe(base);
+    expect(draftFingerprint(snapshot({ from: "hallo@example.ch#4" }))).not.toBe(base);
+    expect(draftFingerprint(snapshot({ replyTo: "anders@example.ch" }))).not.toBe(base);
+    expect(draftFingerprint(snapshot({ links: ["https://boese.example/"] }))).not.toBe(base);
   });
 });

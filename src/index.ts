@@ -94,10 +94,12 @@ if (defaultDriveId !== undefined && !(Number.isInteger(defaultDriveId) && defaul
 // Get transport configuration from environment
 const transport = process.env.MCP_TRANSPORT || "stdio";
 
-if (transport === "http" && !process.env.MCP_AUTH_TOKEN && process.env.MCP_ALLOW_NO_AUTH !== "true") {
+if (transport === "http" && !process.env.MCP_AUTH_TOKEN?.trim() && process.env.MCP_ALLOW_NO_AUTH !== "true") {
   fail("MCP_AUTH_TOKEN is required for the HTTP transport. Set MCP_ALLOW_NO_AUTH=true only behind a proxy that authenticates.");
 }
 
+// Both tokens are trimmed, so two values that differ only in white space count as equal.
+const authToken = process.env.MCP_AUTH_TOKEN?.trim() || undefined;
 const queueToken = process.env.MCP_QUEUE_TOKEN?.trim() || undefined;
 if (transport === "http" && mailQueue && !queueToken) {
   fail("INFOMANIAK_MAIL_QUEUE_FILE is set: the HTTP transport then needs MCP_QUEUE_TOKEN, the key that may queue mail.");
@@ -117,15 +119,22 @@ const stateless = process.env.MCP_STATELESS === "true";
 // Start the server with the selected transport
 async function main() {
   if (mailQueue) {
-    mailQueue.start();
+    const queue = mailQueue;
+    queue.start();
     console.error(`Mail queue on (${queueFile})`);
+    // Let a send in progress finish and hand the queue file over cleanly.
+    const shutdown = () => {
+      void queue.stop().finally(() => process.exit(0));
+    };
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
   }
   if (transport === "http") {
     await startHttpServer(createServer, {
       port,
       stateless,
       host: process.env.MCP_HOST || undefined,
-      authToken: process.env.MCP_AUTH_TOKEN || undefined,
+      authToken,
       queueToken,
       allowNoAuth: process.env.MCP_ALLOW_NO_AUTH === "true",
       corsOrigins: parseCorsOrigins(process.env.MCP_CORS_ORIGINS),

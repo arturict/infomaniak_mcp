@@ -142,11 +142,26 @@ export interface DraftAttachmentInput {
   content: Uint8Array;
 }
 
-/** A failed mail API request; `status` lets callers tell a missing draft from an outage. */
+/**
+ * A failed mail API request. `refused` is true when the API answered and said
+ * no (a 4xx other than a timeout, or an error envelope): the request then had
+ * no effect. Anything else (timeout, 5xx, a broken response) leaves open
+ * whether it took effect.
+ */
 export class MailApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  readonly refused: boolean;
+  constructor(message: string, readonly status: number, refused?: boolean) {
     super(message);
     this.name = "MailApiError";
+    this.refused = refused ?? (status >= 400 && status < 500 && status !== 408);
+  }
+}
+
+/** The draft GET itself answered 404: the draft was deleted or has been sent. */
+export class DraftGoneError extends Error {
+  constructor(draftUuid: string) {
+    super(`Draft ${draftUuid} does not exist`);
+    this.name = "DraftGoneError";
   }
 }
 
@@ -161,6 +176,11 @@ export interface DraftSnapshot {
   /** One entry per attachment: name and size where the API gives them, else its id. */
   attachments: string[];
   inReplyTo: string | null;
+  /** Sender address and identity, and the reply-to address. */
+  from: string;
+  replyTo: string;
+  /** Every link and image address in the body, so a changed target is noticed even if the text is not. */
+  links: string[];
 }
 
 /** A draft read from the API together with the payload that sends exactly that state. */
@@ -524,7 +544,9 @@ export class MailClient {
     const response = await this.fetchOk(`${base}${path}`, { ...init, headers });
     const json: unknown = await response.json();
     if (!isRecord(json) || json.result !== "success") {
-      throw new Error(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`);
+      // A well-formed error envelope is a refusal; anything else is an unclear answer.
+      const refused = isRecord(json) && json.result === "error";
+      throw new MailApiError(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`, response.status, refused);
     }
     return json.data;
   }
@@ -1090,9 +1112,23 @@ export class MailClient {
    * saved here. Throws MailApiError with status 404 when it no longer exists.
    */
   async fetchDraft(mailboxUuid: string, draftUuid: string): Promise<FetchedDraft> {
-    const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`);
+    let data: unknown;
+    try {
+      data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`);
+    } catch (error) {
+      // Only a 404 of this request means the draft is gone; a 404 of a later lookup does not.
+      if (error instanceof MailApiError && error.status === 404) throw new DraftGoneError(draftUuid);
+      throw error;
+    }
     const payload = draftPayloadFromApi(data, draftUuid, await this.draftSender(mailboxUuid, data));
     if (!payload) throw new Error(`Draft ${draftUuid} could not be read safely, so it is not sent.`);
+    // The send payload is rebuilt from the fields above. Parts it cannot carry would be lost silently.
+    if (isRecord(data)) {
+      const quote = typeof data.quote === "string" ? data.quote.trim() : "";
+      if (quote || data.forwarded_uid || data.encrypted === true) {
+        throw new Error(`Draft ${draftUuid} has a quoted, forwarded or encrypted part this server cannot send faithfully; send it from kMail.`);
+      }
+    }
     const emails = (list: Recipient[] | null) => (list ?? []).map((r) => r.email.trim().toLowerCase());
     const raw = isRecord(data) && Array.isArray(data.attachments) ? data.attachments : [];
     const attachments = raw.map((att: unknown, i: number) => {
@@ -1108,6 +1144,9 @@ export class MailClient {
         text: payload.mime_type === "text/plain" ? payload.body.trim() : htmlToText(payload.body),
         attachments,
         inReplyTo: payload.in_reply_to,
+        from: `${payload.from.email.trim().toLowerCase()}#${payload.identity_id ?? ""}`,
+        replyTo: payload.reply_to.email.trim().toLowerCase(),
+        links: [...payload.body.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map((m) => m[1] ?? m[2] ?? ""),
       },
       payload,
     };
