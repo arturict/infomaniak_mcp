@@ -234,12 +234,25 @@ queue survives restarts.
   the entry until it is queued again, so nothing goes out that was edited
   after it was queued.
 - Queueing a draft that already waits replaces its entry.
-- A failed try is repeated after 1, 5, 15 and 30 minutes, then the entry is
-  held. After a failed send request the server looks at the draft: gone means
-  it went out (the entry is marked sent with a note), still there means it
-  did not.
+- Reading the draft failed, or the API refused the send (a 4xx answer): the
+  try is repeated after 1, 5, 15 and 30 minutes, then the entry is held.
+- A send request without a clear answer (timeout, broken connection, 5xx) is
+  **never repeated**, so no mail goes out twice. The server looks at the
+  draft: gone means it went out (marked sent, with a note), still there
+  means the entry is held until someone has looked at the Sent folder. The
+  same applies to an entry that was being sent when the server stopped.
+- A draft sent through the queue cannot be queued again.
 - An entry found more than `INFOMANIAK_MAIL_QUEUE_MAX_LATE_MINUTES` after
   its time (the server was off) is held, not sent late.
+- A held entry is not reported anywhere by itself: look at
+  `infomaniak_mail_queue_list` after the planned time.
+- Besides recipients, subject and text, the sender, the reply-to address,
+  every link and image address and each attachment's name and size count as
+  the draft's content. A draft with a quoted or forwarded part is refused;
+  send such a mail from kMail.
+- One process owns the queue file (`<file>.lock`, renewed every 20 seconds).
+  A second process on the same file neither sends nor accepts changes; it
+  takes over when the first stops, or 90 seconds after it died.
 
 Over HTTP the queue tools are listed only for a session opened with
 `MCP_QUEUE_TOKEN`. Give that key only to the clients that may cause mail to
