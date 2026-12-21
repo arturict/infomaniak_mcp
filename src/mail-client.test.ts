@@ -192,6 +192,15 @@ describe("draft body and signature", () => {
     expect(html).toContain(SIGNATURE);
   });
 
+  it("marks the text and the signature so the kMail composer builds no link preview cards", () => {
+    const signed = createHtmlBody("Siehe https://a.example/x und b.example.", SIGNATURE);
+    expect(signed).toMatch(/<body><div data-ik-opengraph-ignore="" style="[^"]+"><p /);
+    expect(signed.match(/data-ik-opengraph-ignore=""/g)).toHaveLength(2);
+    const unsigned = createHtmlBody("Siehe https://a.example/x");
+    expect(unsigned).toMatch(/<body><div data-ik-opengraph-ignore="" style="[^"]+"><p /);
+    expect(unsigned.match(/data-ik-opengraph-ignore=""/g)).toHaveLength(1);
+  });
+
   it("detects a body that already has the signature", () => {
     expect(bodyHasSignature("Hi\n\nArtur Ferreira\nGründer, Example", SIGNATURE)).toBe(true);
     expect(bodyHasSignature("see https://example.com/a.png", SIGNATURE)).toBe(true);

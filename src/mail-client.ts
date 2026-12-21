@@ -267,10 +267,17 @@ export function plainTextToHtml(body: string): string {
     .join("");
 }
 
-/** The HTML draft body: the plain text rendered as HTML, then the signature when given. */
+/**
+ * The HTML draft body: the plain text rendered as HTML, then the signature when given.
+ *
+ * Both parts carry `data-ik-opengraph-ignore`. Without it the kMail composer, on opening the
+ * draft, replaces every link and every bare domain in the text with a preview card. That
+ * rewrites the text, drops line breaks next to the link, and makes Infomaniak's proxy fetch
+ * each address (a personal access link then counts as a visit before the mail is sent).
+ */
 export function createHtmlBody(body: string, signatureHtml?: string): string {
   const signature = signatureHtml ? `<div data-ik-opengraph-ignore="">${signatureHtml}</div>` : "";
-  return `<html><body><div style="${BODY_STYLE}">${plainTextToHtml(body)}</div>${signature}</body></html>`;
+  return `<html><body><div data-ik-opengraph-ignore="" style="${BODY_STYLE}">${plainTextToHtml(body)}</div>${signature}</body></html>`;
 }
 
 function normaliseText(text: string): string {
