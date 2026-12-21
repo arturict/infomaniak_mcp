@@ -13,6 +13,9 @@
  *              purchases, nameserver changes, deletions that cannot be undone,
  *              public links, server reboots and non-GET generic API calls
  * - send       INFOMANIAK_ENABLE_MAIL_SEND=true (sending e-mail)
+ * - queue      the mail queue: the server sends a queued draft at its time.
+ *              Needs INFOMANIAK_MAIL_QUEUE_FILE; over HTTP only a session that
+ *              presented MCP_QUEUE_TOKEN gets these tools
  *
  * Tools without a rule are never listed or callable.
  */
@@ -37,7 +40,7 @@ export type Toolset = (typeof TOOLSETS)[number];
 
 export const DEFAULT_TOOLSETS: readonly Toolset[] = ["account", "mail", "drive", "domain"];
 
-export type Access = "read" | "low_risk" | "write" | "dangerous" | "send";
+export type Access = "read" | "low_risk" | "write" | "dangerous" | "send" | "queue";
 
 export interface ToolRule {
   toolset: Toolset;
@@ -49,6 +52,8 @@ export interface ToolPolicy {
   allowWrites: boolean;
   allowDangerous: boolean;
   enableMailSend: boolean;
+  /** The mail queue tools; set per session, never from the tool flags above. */
+  mailQueue: boolean;
 }
 
 function rules(toolset: Toolset, byAccess: Partial<Record<Access, string[]>>): [string, ToolRule][] {
@@ -58,6 +63,7 @@ function rules(toolset: Toolset, byAccess: Partial<Record<Access, string[]>>): [
     ["write", byAccess.write],
     ["dangerous", byAccess.dangerous],
     ["send", byAccess.send],
+    ["queue", byAccess.queue],
   ];
   return groups.flatMap(([access, names]) =>
     (names ?? []).map((name): [string, ToolRule] => [`infomaniak_${name}`, { toolset, access }]),
@@ -91,6 +97,7 @@ const TOOL_RULES = new Map<string, ToolRule>([
       "mail_flag",
     ],
     send: ["mail_send_draft"],
+    queue: ["mail_queue_add", "mail_queue_list", "mail_queue_cancel"],
   }),
   ...rules("drive", {
     read: [
@@ -229,6 +236,7 @@ export function policyFromEnv(env: Record<string, string | undefined>): ToolPoli
     allowWrites: parseFlag(env.INFOMANIAK_ALLOW_WRITES),
     allowDangerous: parseFlag(env.INFOMANIAK_ALLOW_DANGEROUS),
     enableMailSend: parseFlag(env.INFOMANIAK_ENABLE_MAIL_SEND),
+    mailQueue: false,
   };
 }
 
@@ -245,6 +253,8 @@ function accessRefusal(access: Access, policy: ToolPolicy): string | null {
         : "it is a dangerous operation; it needs both INFOMANIAK_ALLOW_WRITES=true and INFOMANIAK_ALLOW_DANGEROUS=true";
     case "send":
       return policy.enableMailSend ? null : "sending e-mail is disabled; set INFOMANIAK_ENABLE_MAIL_SEND=true to enable it";
+    case "queue":
+      return policy.mailQueue ? null : "the mail queue is not available to this client; it needs the queue key";
   }
 }
 

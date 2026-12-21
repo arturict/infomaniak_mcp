@@ -15,6 +15,7 @@ import {
   CreateSiteSchema,
   CreateDatabaseSchema,
   ApiCallSchema,
+  MailQueueAddSchema,
 } from './schemas.js';
 
 describe('validate helper', () => {
@@ -384,5 +385,19 @@ describe('ApiCallSchema', () => {
       });
       expect(result.method).toBe(method);
     }
+  });
+});
+
+describe('MailQueueAddSchema', () => {
+  it('accepts a send time with an offset or Z', () => {
+    expect(validate(MailQueueAddSchema, { draft_uuid: 'd', send_at: '2027-01-11T09:00:00+01:00' }).send_at).toBe('2027-01-11T09:00:00+01:00');
+    expect(() => validate(MailQueueAddSchema, { draft_uuid: 'd', send_at: '2027-01-11T08:00:00Z' })).not.toThrow();
+  });
+
+  it('rejects a time without an offset, a bare date and free text', () => {
+    for (const send_at of ['2027-01-11T09:00:00', '2027-01-11', 'morgen um 9', '']) {
+      expect(() => validate(MailQueueAddSchema, { draft_uuid: 'd', send_at })).toThrow();
+    }
+    expect(() => validate(MailQueueAddSchema, { send_at: '2027-01-11T08:00:00Z' })).toThrow();
   });
 });

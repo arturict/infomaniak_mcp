@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { MailClient, draftPayloadFromApi, createHtmlBody, bodyHasSignature, pickSignature } from "./mail-client.js";
+import { DraftGoneError, MailApiError, MailClient, draftPayloadFromApi, createHtmlBody, bodyHasSignature, pickSignature } from "./mail-client.js";
 
 const API = "https://mail.example.com/api";
 const MANAGER = "https://manager.example.com/1";
@@ -152,6 +152,161 @@ describe("drafts", () => {
       identity_id: "3",
       action: "save",
     });
+  });
+
+  it("reads a draft fresh for the queue and sends exactly that state, not the cached copy", async () => {
+    const stored = {
+      uuid: "d-1",
+      subject: "In kMail geändert",
+      body: { type: "text/html", value: "<div><p>Neuer Text</p><p>Zeile <a href=\"https://a.example/x\">https://a.example/x</a></p></div>" },
+      to: [{ name: "Kundin", email: "Kundin@Example.com" }],
+      cc: null,
+      bcc: [{ name: "", email: "archiv@example.com" }],
+      identity_id: 3,
+      in_reply_to: null,
+      attachments: [{ uuid: "att-1", name: "rechnung.pdf", size: 1200 }],
+    };
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${MANAGER}/mail_hostings/7/mailboxes/info/signatures`]: () => ({
+        signatures: [{ id: 3, sender: "info@example.com", full_name: "Example AG", is_default: true }],
+      }),
+      [`POST ${API}/mail/uuid-1/draft`]: () => ({ uuid: "d-1", uid: "900" }),
+      [`GET ${API}/mail/uuid-1/draft/d-1`]: () => stored,
+      [`PUT ${API}/mail/uuid-1/draft/d-1`]: () => ({ uid: "901" }),
+    });
+    const c = client();
+    // The process cache now holds the first version of the draft.
+    await c.createDraft(undefined, { to: "alt@example.com", subject: "Alt", body: "Alter Text", signature: false });
+
+    const fetched = await c.fetchDraft("uuid-1", "d-1");
+    expect(fetched.snapshot).toEqual({
+      to: ["kundin@example.com"],
+      cc: [],
+      bcc: ["archiv@example.com"],
+      subject: "In kMail geändert",
+      text: "Neuer Text\n\nZeile https://a.example/x",
+      attachments: ["rechnung.pdf|1200"],
+      inReplyTo: null,
+      from: "info@example.com#3",
+      replyTo: "info@example.com",
+      links: ["https://a.example/x"],
+    });
+
+    await c.sendFetchedDraft("uuid-1", "d-1", fetched);
+    const sent = JSON.parse(String(calls("PUT")[0][1].body));
+    expect(sent).toMatchObject({
+      action: "send",
+      delay: 0,
+      uuid: "d-1",
+      subject: "In kMail geändert",
+      to: [{ name: "Kundin", email: "Kundin@Example.com" }],
+      bcc: [{ name: "", email: "archiv@example.com" }],
+      attachments: ["att-1"],
+      identity_id: "3",
+      from: { name: "Example AG", email: "info@example.com" },
+    });
+    expect(sent.body).toContain("Neuer Text");
+    // The fetched state is not altered by sending.
+    expect((fetched.payload as { action: string }).action).toBe("save");
+  });
+
+  it("reports a missing draft with its status and never sends a draft it cannot read", async () => {
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${API}/mail/uuid-1/draft/odd`]: () => ({ subject: "x", to: "not-a-list" }),
+    });
+    const c = client();
+    // What the live API answers for a deleted or sent draft.
+    const notFound = () => Response.json({ result: "error", error: { code: "draft__not_found", description: "Draft not found" } }, { status: 404 });
+    mockFetch.mockResolvedValueOnce(notFound());
+    await expect(c.fetchDraft("uuid-1", "gone")).rejects.toBeInstanceOf(DraftGoneError);
+    // A 404 for another reason (gateway, mailbox route) does not say the draft is gone.
+    mockFetch.mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    const other = await c.fetchDraft("uuid-1", "gone").catch((e: unknown) => e);
+    expect(other).toBeInstanceOf(MailApiError);
+    expect(other).not.toBeInstanceOf(DraftGoneError);
+    mockFetch.mockResolvedValueOnce(Response.json({ result: "error", error: { code: "mailbox__not_found" } }, { status: 404 }));
+    expect(await c.fetchDraft("uuid-1", "gone").catch((e: unknown) => e)).not.toBeInstanceOf(DraftGoneError);
+    await expect(c.fetchDraft("uuid-1", "odd")).rejects.toThrow(/not sent/);
+    expect(calls("PUT")).toHaveLength(0);
+  });
+
+  it("does not report a draft as gone when another lookup answers 404", async () => {
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      // The identity lookup (signatures) is missing, so it answers 404.
+      [`GET ${API}/mail/uuid-1/draft/d-9`]: () => ({ subject: "x", body: "<p>y</p>", to: [{ email: "a@example.com" }], identity_id: 3 }),
+    });
+    const error = await client().fetchDraft("uuid-1", "d-9").catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(DraftGoneError);
+    expect(error).toBeInstanceOf(Error);
+  });
+
+  it("refuses to queue a draft with a quoted or forwarded part it would drop", async () => {
+    const base = { subject: "x", body: "<p>y</p>", to: [{ email: "a@example.com" }], from: [{ name: "A", email: "info@example.com" }] };
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${API}/mail/uuid-1/draft/quoted`]: () => ({ ...base, quote: "<blockquote>alt</blockquote>" }),
+      [`GET ${API}/mail/uuid-1/draft/forward`]: () => ({ ...base, forwarded_uid: "12@F1" }),
+      [`GET ${API}/mail/uuid-1/draft/plain`]: () => ({ ...base, quote: "", forwarded_uid: null }),
+    });
+    const c = client();
+    await expect(c.fetchDraft("uuid-1", "quoted")).rejects.toThrow(/send it from kMail/);
+    await expect(c.fetchDraft("uuid-1", "forward")).rejects.toThrow(/send it from kMail/);
+    expect((await c.fetchDraft("uuid-1", "plain")).snapshot.subject).toBe("x");
+  });
+
+  it("sends a draft without identity from the mailbox address and does not guess a missing identity", async () => {
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${MANAGER}/mail_hostings/7/mailboxes/info/signatures`]: () => ({ signatures: [{ id: 3, sender: "info@example.com", full_name: "Example AG" }] }),
+      // What the live API returns for a draft made by this server: no `from`, identity_id null.
+      [`GET ${API}/mail/uuid-1/draft/plain`]: () => ({ subject: "x", body: "<p>y</p>", to: [{ email: "a@example.com" }], cc: [], bcc: [], identity_id: null, references: null }),
+      [`GET ${API}/mail/uuid-1/draft/lost`]: () => ({ subject: "x", body: "<p>y</p>", to: [{ email: "a@example.com" }], identity_id: 99 }),
+    });
+    const c = client();
+    const fetched = await c.fetchDraft("uuid-1", "plain");
+    expect(fetched.snapshot.from).toBe("info@example.com#");
+    expect(fetched.payload).toMatchObject({ identity_id: null, from: { email: "info@example.com" } });
+    await expect(c.fetchDraft("uuid-1", "lost")).rejects.toThrow(/not sent/);
+  });
+
+  it("refuses a draft kMail has already scheduled", async () => {
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${API}/mail/uuid-1/draft/planned`]: () => ({ subject: "x", body: "<p>y</p>", to: [{ email: "a@example.com" }], identity_id: null, schedule_date: "2027-01-11T09:00:00+01:00" }),
+    });
+    await expect(client().fetchDraft("uuid-1", "planned")).rejects.toThrow(/already scheduled in kMail/);
+    expect(calls("PUT")).toHaveLength(0);
+  });
+
+  it("sees a changed link whether or not its address is quoted", async () => {
+    const draft = (body: string) => () => ({ subject: "x", body, to: [{ email: "a@example.com" }], identity_id: null });
+    respondWith({
+      [`GET ${API}/mailbox`]: mailboxes,
+      [`GET ${API}/mail/uuid-1/draft/a`]: draft('<p><a href=https://a.example/x>Hier</a> <img src="https://a.example/i.png"> <a href=\'https://b.example\'>da</a></p>'),
+    });
+    expect((await client().fetchDraft("uuid-1", "a")).snapshot.links).toEqual(["https://a.example/x", "https://a.example/i.png", "https://b.example"]);
+  });
+
+  it("tells a refusal from an unclear answer", async () => {
+    expect(new MailApiError("x", 400).refused).toBe(true);
+    expect(new MailApiError("x", 429).refused).toBe(true);
+    expect(new MailApiError("x", 408).refused).toBe(false);
+    expect(new MailApiError("x", 500).refused).toBe(false);
+    mockFetch.mockResolvedValueOnce(Response.json({ result: "error", error: { code: "draft__invalid" } }, { status: 400 }));
+    const refusal = await client().fetchDraft("uuid-1", "d").catch((e: unknown) => e);
+    expect(refusal).toBeInstanceOf(MailApiError);
+    expect((refusal as MailApiError).refused).toBe(true);
+    // An error envelope behind a 2xx status is not a clear no.
+    mockFetch.mockResolvedValueOnce(Response.json({ result: "error", error: { code: "draft__invalid" } }));
+    const envelope = await client().fetchDraft("uuid-1", "d").catch((e: unknown) => e);
+    expect(envelope).toBeInstanceOf(MailApiError);
+    expect((envelope as MailApiError).refused).toBe(false);
+    mockFetch.mockResolvedValueOnce(Response.json(["unexpected"]));
+    const odd = await client().fetchDraft("uuid-1", "d").catch((e: unknown) => e);
+    expect((odd as MailApiError).refused).toBe(false);
   });
 
   it("never saves over a draft it cannot read completely", async () => {

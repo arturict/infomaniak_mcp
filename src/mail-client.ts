@@ -142,6 +142,74 @@ export interface DraftAttachmentInput {
   content: Uint8Array;
 }
 
+/**
+ * A failed mail API request. `refused` is true when the API answered with a
+ * 4xx other than a timeout: the request then had no effect. Anything else
+ * (timeout, 5xx, a 2xx answer that is not a success) leaves open whether it
+ * took effect.
+ */
+export class MailApiError extends Error {
+  readonly refused: boolean;
+  /** `code` is the error code of the API's error envelope, when there was one. */
+  constructor(message: string, readonly status: number, readonly code: string | null = null) {
+    super(message);
+    this.name = "MailApiError";
+    this.refused = status >= 400 && status < 500 && status !== 408;
+  }
+
+  /**
+   * The API said that this draft does not exist: 404 with the code
+   * `draft__not_found`, which is what it answers for a deleted draft and,
+   * a few seconds after sending, for a sent one (measured 2026-12-21). A 404
+   * for any other reason is not taken for a missing draft.
+   */
+  get draftNotFound(): boolean {
+    return this.status === 404 && this.code === "draft__not_found";
+  }
+}
+
+function errorCode(text: string): string | null {
+  try {
+    const json: unknown = JSON.parse(text);
+    const error = isRecord(json) ? json.error : null;
+    return isRecord(error) && typeof error.code === "string" ? error.code : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The draft GET itself answered "draft not found": the draft was deleted or has been sent. */
+export class DraftGoneError extends Error {
+  constructor(draftUuid: string) {
+    super(`Draft ${draftUuid} does not exist`);
+    this.name = "DraftGoneError";
+  }
+}
+
+/** What a queued draft looked like when it was read: enough to describe it and to notice a change. */
+export interface DraftSnapshot {
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  /** The body as plain text; cosmetic changes of the stored HTML do not alter it. */
+  text: string;
+  /** One entry per attachment: name and size where the API gives them, else its id. */
+  attachments: string[];
+  inReplyTo: string | null;
+  /** Sender address and identity, and the reply-to address. */
+  from: string;
+  replyTo: string;
+  /** Every link and image address in the body, so a changed target is noticed even if the text is not. */
+  links: string[];
+}
+
+/** A draft read from the API together with the payload that sends exactly that state. */
+export interface FetchedDraft {
+  snapshot: DraftSnapshot;
+  payload: unknown;
+}
+
 export interface DraftInput {
   to: string;
   subject: string;
@@ -486,7 +554,11 @@ export class MailClient {
     });
     if (!response.ok) {
       const text = await response.text();
-      throw new Error(`Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`);
+      throw new MailApiError(
+        `Mail API request failed: ${response.status} ${response.statusText}\n${text.slice(0, 500)}`,
+        response.status,
+        errorCode(text),
+      );
     }
     return response;
   }
@@ -497,7 +569,8 @@ export class MailClient {
     const response = await this.fetchOk(`${base}${path}`, { ...init, headers });
     const json: unknown = await response.json();
     if (!isRecord(json) || json.result !== "success") {
-      throw new Error(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`);
+      // A 2xx answer that is not a success envelope is not a clear no: `refused` stays false.
+      throw new MailApiError(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`, response.status);
     }
     return json.data;
   }
@@ -1047,6 +1120,78 @@ export class MailClient {
     const payload = await this.loadDraft(mailboxUuid, draftUuid);
     payload.action = "send";
     payload.delay = delaySeconds;
+    payload.uuid = draftUuid;
+    payload.resource = `/api/mail/${mailboxUuid}/draft/${draftUuid}`;
+    const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    this.draftsCache.delete(draftUuid);
+    return data;
+  }
+
+  /**
+   * The draft as it is stored at Infomaniak right now, never the copy cached
+   * by this process: a draft may have been edited in kMail since it was
+   * saved here. Throws MailApiError with status 404 when it no longer exists.
+   */
+  async fetchDraft(mailboxUuid: string, draftUuid: string): Promise<FetchedDraft> {
+    let data: unknown;
+    try {
+      data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`);
+    } catch (error) {
+      // Only "draft not found" for this request means the draft is gone; a 404 of a later lookup does not.
+      if (error instanceof MailApiError && error.draftNotFound) throw new DraftGoneError(draftUuid);
+      throw error;
+    }
+    // The API returns no sender, only identity_id. A draft without one is sent from the mailbox's
+    // default identity (the API ignores the name given here); an identity that cannot be found is not guessed.
+    const noIdentity = isRecord(data) && (data.identity_id === null || data.identity_id === undefined);
+    const sender = noIdentity
+      ? { name: "", email: (await this.resolveMailbox(mailboxUuid)).email }
+      : await this.draftSender(mailboxUuid, data);
+    const payload = draftPayloadFromApi(data, draftUuid, sender);
+    if (!payload) throw new Error(`Draft ${draftUuid} could not be read safely, so it is not sent.`);
+    if (isRecord(data)) {
+      // The send payload is rebuilt from the fields above. Parts it cannot carry would be lost silently.
+      const quote = typeof data.quote === "string" ? data.quote.trim() : "";
+      if (quote || data.forwarded_uid || data.encrypted === true) {
+        throw new Error(`Draft ${draftUuid} has a quoted, forwarded or encrypted part this server cannot send faithfully; send it from kMail.`);
+      }
+      // kMail sends a scheduled draft itself; queueing it as well would send it twice.
+      // (`schedule_date` is the field the live draft GET returns; null when not scheduled.)
+      if (data.schedule_date) {
+        throw new Error(`Draft ${draftUuid} is already scheduled in kMail (${String(data.schedule_date)}); cancel that schedule first.`);
+      }
+    }
+    const emails = (list: Recipient[] | null) => (list ?? []).map((r) => r.email.trim().toLowerCase());
+    const raw = isRecord(data) && Array.isArray(data.attachments) ? data.attachments : [];
+    const attachments = raw.map((att: unknown, i: number) => {
+      if (isRecord(att) && typeof att.name === "string") return `${att.name}|${num(att.size) ?? ""}`;
+      return payload.attachments[i] ?? "";
+    });
+    return {
+      snapshot: {
+        to: emails(payload.to),
+        cc: emails(payload.cc),
+        bcc: emails(payload.bcc),
+        subject: payload.subject,
+        text: payload.mime_type === "text/plain" ? payload.body.trim() : htmlToText(payload.body),
+        attachments,
+        inReplyTo: payload.in_reply_to,
+        from: `${payload.from.email.trim().toLowerCase()}#${payload.identity_id ?? ""}`,
+        replyTo: payload.reply_to.email.trim().toLowerCase(),
+        links: [...payload.body.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)].map((m) => m[1] ?? m[2] ?? m[3] ?? ""),
+      },
+      payload,
+    };
+  }
+
+  /** Send a draft exactly as fetchDraft returned it. */
+  async sendFetchedDraft(mailboxUuid: string, draftUuid: string, fetched: FetchedDraft): Promise<unknown> {
+    const payload = { ...(fetched.payload as DraftPayload) };
+    payload.action = "send";
+    payload.delay = 0;
     payload.uuid = draftUuid;
     payload.resource = `/api/mail/${mailboxUuid}/draft/${draftUuid}`;
     const data = await this.apiRequest(`/mail/${encodeURIComponent(mailboxUuid)}/draft/${encodeURIComponent(draftUuid)}`, {

@@ -16,6 +16,7 @@ import { InfomaniakClient, KDRIVE_ROOT_ID } from "./infomaniak-client.js";
 import { KChatClient } from "./kchat-client.js";
 import { MailClient } from "./mail-client.js";
 import { mailTools, handleMailToolCall } from "./mail-tools.js";
+import type { MailQueue } from "./mail-queue.js";
 import { type ToolPolicy, callRefusal, isToolListed } from "./tool-policy.js";
 import {
   ToolContent,
@@ -1320,6 +1321,8 @@ export interface ServerDeps {
   client: InfomaniakClient;
   mailClient: MailClient;
   kchatClient?: KChatClient | null;
+  /** Present when INFOMANIAK_MAIL_QUEUE_FILE is set. */
+  mailQueue?: MailQueue | null;
 }
 
 export interface ServerOptions {
@@ -1369,7 +1372,7 @@ async function handleToolCall(
     return handleKChatToolCall(kchatClient, name, args);
   }
   if (name.startsWith("infomaniak_mail_")) {
-    return handleMailToolCall(deps.mailClient, name, args);
+    return handleMailToolCall(deps.mailClient, name, args, deps.mailQueue);
   }
   switch (name) {
     // Profile & Account (no validation needed - no args)
