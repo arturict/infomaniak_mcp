@@ -248,11 +248,15 @@ queue survives restarts.
   `infomaniak_mail_queue_list` after the planned time.
 - Besides recipients, subject and text, the sender, the reply-to address,
   every link and image address and each attachment's name and size count as
-  the draft's content. A draft with a quoted or forwarded part is refused;
-  send such a mail from kMail.
-- One process owns the queue file (`<file>.lock`, renewed every 20 seconds).
-  A second process on the same file neither sends nor accepts changes; it
-  takes over when the first stops, or 90 seconds after it died.
+  the draft's content. A draft with a quoted, forwarded or encrypted part is
+  refused; send such a mail from kMail. A draft that kMail itself has
+  scheduled is refused too, because it would go out twice.
+- A draft without a sending identity goes out from the mailbox's default
+  identity.
+- One process owns the queue file (`<file>.lock`, created exclusively and
+  renewed every 15 seconds). A second process on the same file neither sends
+  nor accepts changes; it takes over when the first stops, or 90 seconds
+  after it died. A process that lost the file writes and sends nothing.
 
 Over HTTP the queue tools are listed only for a session opened with
 `MCP_QUEUE_TOKEN`. Give that key only to the clients that may cause mail to

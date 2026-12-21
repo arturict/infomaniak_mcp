@@ -143,17 +143,17 @@ export interface DraftAttachmentInput {
 }
 
 /**
- * A failed mail API request. `refused` is true when the API answered and said
- * no (a 4xx other than a timeout, or an error envelope): the request then had
- * no effect. Anything else (timeout, 5xx, a broken response) leaves open
- * whether it took effect.
+ * A failed mail API request. `refused` is true when the API answered with a
+ * 4xx other than a timeout: the request then had no effect. Anything else
+ * (timeout, 5xx, a 2xx answer that is not a success) leaves open whether it
+ * took effect.
  */
 export class MailApiError extends Error {
   readonly refused: boolean;
-  constructor(message: string, readonly status: number, refused?: boolean) {
+  constructor(message: string, readonly status: number) {
     super(message);
     this.name = "MailApiError";
-    this.refused = refused ?? (status >= 400 && status < 500 && status !== 408);
+    this.refused = status >= 400 && status < 500 && status !== 408;
   }
 }
 
@@ -544,9 +544,8 @@ export class MailClient {
     const response = await this.fetchOk(`${base}${path}`, { ...init, headers });
     const json: unknown = await response.json();
     if (!isRecord(json) || json.result !== "success") {
-      // A well-formed error envelope is a refusal; anything else is an unclear answer.
-      const refused = isRecord(json) && json.result === "error";
-      throw new MailApiError(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`, response.status, refused);
+      // A 2xx answer that is not a success envelope is not a clear no: `refused` stays false.
+      throw new MailApiError(`Mail API returned an error: ${JSON.stringify(json).slice(0, 500)}`, response.status);
     }
     return json.data;
   }
@@ -1120,13 +1119,23 @@ export class MailClient {
       if (error instanceof MailApiError && error.status === 404) throw new DraftGoneError(draftUuid);
       throw error;
     }
-    const payload = draftPayloadFromApi(data, draftUuid, await this.draftSender(mailboxUuid, data));
+    // The API returns no sender, only identity_id. A draft without one is sent from the mailbox's
+    // default identity (the API ignores the name given here); an identity that cannot be found is not guessed.
+    const noIdentity = isRecord(data) && (data.identity_id === null || data.identity_id === undefined);
+    const sender = noIdentity
+      ? { name: "", email: (await this.resolveMailbox(mailboxUuid)).email }
+      : await this.draftSender(mailboxUuid, data);
+    const payload = draftPayloadFromApi(data, draftUuid, sender);
     if (!payload) throw new Error(`Draft ${draftUuid} could not be read safely, so it is not sent.`);
-    // The send payload is rebuilt from the fields above. Parts it cannot carry would be lost silently.
     if (isRecord(data)) {
+      // The send payload is rebuilt from the fields above. Parts it cannot carry would be lost silently.
       const quote = typeof data.quote === "string" ? data.quote.trim() : "";
       if (quote || data.forwarded_uid || data.encrypted === true) {
         throw new Error(`Draft ${draftUuid} has a quoted, forwarded or encrypted part this server cannot send faithfully; send it from kMail.`);
+      }
+      // kMail sends a scheduled draft itself; queueing it as well would send it twice.
+      if (data.schedule_date) {
+        throw new Error(`Draft ${draftUuid} is already scheduled in kMail (${String(data.schedule_date)}); cancel that schedule first.`);
       }
     }
     const emails = (list: Recipient[] | null) => (list ?? []).map((r) => r.email.trim().toLowerCase());
@@ -1146,7 +1155,7 @@ export class MailClient {
         inReplyTo: payload.in_reply_to,
         from: `${payload.from.email.trim().toLowerCase()}#${payload.identity_id ?? ""}`,
         replyTo: payload.reply_to.email.trim().toLowerCase(),
-        links: [...payload.body.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map((m) => m[1] ?? m[2] ?? ""),
+        links: [...payload.body.matchAll(/\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi)].map((m) => m[1] ?? m[2] ?? m[3] ?? ""),
       },
       payload,
     };

@@ -21,6 +21,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { dirname } from "node:path";
 import { DraftGoneError, MailApiError, type DraftSnapshot, type FetchedDraft } from "./mail-client.js";
 
@@ -104,17 +105,14 @@ function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300);
 }
 
-/** Write a file completely (data on disk) before it replaces the old one. */
-function writeFile(path: string, content: string): void {
-  const tmp = `${path}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
+/** Write `content` to `fd` and wait until it is on disk. */
+function writeAndSync(fd: number, content: string): void {
   try {
     writeSync(fd, content);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
-  renameSync(tmp, path);
 }
 
 export class MailQueue {
@@ -128,9 +126,12 @@ export class MailQueue {
   private readonly lockFile: string;
   private readonly lockId = randomUUID();
   private locked = false;
+  /** Counts loads from disk; an operation that waited on the API checks that the entries are still the same objects. */
+  private generation = 0;
   private entries: QueueEntry[] = [];
   private ticking: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private heartbeat: NodeJS.Timeout | null = null;
 
   constructor(options: MailQueueOptions) {
     this.file = options.file;
@@ -158,21 +159,36 @@ export class MailQueue {
     }
   }
 
+  private ownsLock(): boolean {
+    return this.locked && this.lockOwner() === this.lockId;
+  }
+
+  /** Renew the heartbeat; called from its own timer so a slow send cannot let it go stale. */
+  private beat(): void {
+    if (!this.ownsLock()) return;
+    const at = new Date();
+    try {
+      utimesSync(this.lockFile, at, at);
+    } catch {
+      // The lock vanished between the two calls; the next ownership check notices.
+    }
+  }
+
   /**
    * Take the queue file for this process, or keep it. Returns false while
-   * another live process holds it. The entries are read from disk each time
-   * the lock is taken, because the previous owner may have changed them.
+   * another live process holds it. The lock file is created exclusively, so
+   * only one process can take a free lock. The entries are read from disk
+   * each time the lock is taken, because the previous owner may have changed
+   * them.
    */
   private tryLock(): boolean {
     const owner = this.lockOwner();
-    if (owner === this.lockId) {
-      const at = new Date(this.now());
-      utimesSync(this.lockFile, at, at);
-      return (this.locked = true);
+    if (this.locked && owner === this.lockId) {
+      this.beat();
+      return true;
     }
     this.locked = false;
-    if (owner !== null) {
-      // Compared on the real clock: the heartbeat is a file time.
+    if (owner !== null && owner !== this.lockId) {
       let age = Infinity;
       try {
         age = Date.now() - statSync(this.lockFile).mtimeMs;
@@ -180,10 +196,39 @@ export class MailQueue {
         // Gone between the two reads: free.
       }
       if (age < LOCK_STALE_MS) return false;
+      // Take the dead owner's lock away. The rename succeeds for one process only.
+      const aside = `${this.lockFile}.${this.lockId}.stale`;
+      try {
+        renameSync(this.lockFile, aside);
+      } catch {
+        return false;
+      }
+      let moved: string | null = null;
+      try {
+        moved = readFileSync(aside, "utf8").trim();
+      } catch {
+        // Unreadable: treat as not ours to remove.
+      }
+      if (moved !== owner) {
+        // Another process took the lock in between and this was its fresh one: give it back.
+        try {
+          renameSync(aside, this.lockFile);
+        } catch {
+          // It will notice the missing lock and stop; the next try sorts it out.
+        }
+        return false;
+      }
+      rmSync(aside, { force: true });
     }
-    writeFile(this.lockFile, this.lockId);
-    // Two processes may have written at the same moment; the file tells which one holds it.
-    if (this.lockOwner() !== this.lockId) return false;
+    if (owner !== this.lockId) {
+      let fd: number;
+      try {
+        fd = openSync(this.lockFile, "wx", 0o600);
+      } catch {
+        return false;
+      }
+      writeAndSync(fd, this.lockId);
+    }
     try {
       this.load();
     } catch (error) {
@@ -191,7 +236,8 @@ export class MailQueue {
       rmSync(this.lockFile, { force: true });
       throw error;
     }
-    return (this.locked = true);
+    this.locked = true;
+    return true;
   }
 
   private requireLock(): void {
@@ -202,10 +248,14 @@ export class MailQueue {
 
   // ---- Storage -------------------------------------------------------------
 
+  /** Read the entries from disk. Only called while the lock file names this process. */
   private load(): void {
+    this.generation += 1;
     if (!existsSync(this.file)) {
+      // Worth a line in the log: on a server that had a queue, this means the volume is missing.
+      this.log(`mail queue: no queue file at ${this.file}, starting with an empty queue`);
       this.entries = [];
-      this.write(this.entries);
+      this.writeFile([]);
       return;
     }
     const parsed: unknown = JSON.parse(readFileSync(this.file, "utf8"));
@@ -214,9 +264,20 @@ export class MailQueue {
     this.entries = list as QueueEntry[];
   }
 
-  /** Write a queue state to disk; the rename keeps the old file intact if the write fails. */
+  /** The rename keeps the old file intact if the write fails. */
+  private writeFile(entries: QueueEntry[]): void {
+    const tmp = `${this.file}.${this.lockId}.tmp`;
+    writeAndSync(openSync(tmp, "w", 0o600), JSON.stringify({ version: 1, entries }, null, 1));
+    renameSync(tmp, this.file);
+  }
+
+  /** Write a queue state to disk. A process that no longer owns the file writes nothing. */
   private write(entries: QueueEntry[]): void {
-    writeFile(this.file, JSON.stringify({ version: 1, entries }, null, 1));
+    if (!this.ownsLock()) {
+      this.locked = false;
+      throw new Error("This process no longer owns the mail queue file; nothing was written");
+    }
+    this.writeFile(entries);
   }
 
   /** Old closed entries beyond the limit are dropped. */
@@ -242,6 +303,8 @@ export class MailQueue {
    * on a state the file does not have.
    */
   private touch(entry: QueueEntry, changes: Partial<QueueEntry>): void {
+    // After a reload from disk the old objects are no longer the queue.
+    if (!this.entries.includes(entry)) throw new Error(`Queue entry ${entry.id} is out of date; nothing was written`);
     const next = { ...entry, ...changes, updated_at: this.iso() };
     const entries = this.pruned(this.entries.map((e) => (e === entry ? next : e)));
     this.write(entries);
@@ -299,6 +362,8 @@ export class MailQueue {
     }
     const s = fetched.snapshot;
     if (s.to.length + s.cc.length + s.bcc.length === 0) throw new Error("The draft has no recipient");
+    // The draft was read over the network; make sure this process still owns the queue it writes to.
+    this.requireLock();
 
     const fields = {
       to: s.to,
@@ -378,6 +443,8 @@ export class MailQueue {
     };
     this.timer = setInterval(run, intervalSeconds * 1000);
     this.timer.unref();
+    this.heartbeat = setInterval(() => this.beat(), 15_000);
+    this.heartbeat.unref();
     run();
   }
 
@@ -386,9 +453,17 @@ export class MailQueue {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     if (this.ticking) {
-      await Promise.race([this.ticking.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 8000).unref())]);
+      await Promise.race([this.ticking.catch(() => {}), sleep(8000, undefined, { ref: false })]);
     }
-    if (this.locked && this.lockOwner() === this.lockId) rmSync(this.lockFile, { force: true });
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+    if (this.ownsLock()) {
+      try {
+        rmSync(this.lockFile, { force: true });
+      } catch {
+        // Left behind, it goes stale and the next process takes it over.
+      }
+    }
     this.locked = false;
   }
 
@@ -402,10 +477,11 @@ export class MailQueue {
   }
 
   private async runTick(): Promise<void> {
-    // Also the heartbeat: without the lock this process sends nothing.
+    // Without the lock this process sends nothing.
     if (!this.tryLock()) return;
     // "sending" exists only inside a tick, so one found here was cut off by a stop.
     for (const entry of this.entries.filter((e) => e.status === "sending")) {
+      if (!this.entries.includes(entry)) return;
       await this.reconcile(entry);
     }
     const now = this.now();
@@ -417,8 +493,10 @@ export class MailQueue {
           (e.next_attempt_at === null || Date.parse(e.next_attempt_at) <= now),
       )
       .sort((a, b) => a.send_at.localeCompare(b.send_at));
+    const generation = this.generation;
     for (const entry of due) {
-      if (!this.tryLock()) return;
+      // Lost and retaken in between means the entries were read again: start over on the next tick.
+      if (!this.tryLock() || this.generation !== generation) return;
       await this.process(entry);
     }
   }
@@ -486,11 +564,14 @@ export class MailQueue {
     }
 
     const seen = entry.updated_at;
+    const generation = this.generation;
+    // True when nothing touched the entry while this method waited for the API.
+    const untouched = () => this.generation === generation && entry.updated_at === seen;
     let fetched: FetchedDraft;
     try {
       fetched = await this.mail.fetchDraft(entry.mailbox_uuid, entry.draft_uuid);
     } catch (error) {
-      if (entry.updated_at !== seen) return;
+      if (!untouched()) return;
       if (isGone(error)) {
         this.touch(entry, {
           status: "cancelled",
@@ -504,13 +585,15 @@ export class MailQueue {
       return;
     }
     // Cancelled or queued again while the draft was read.
-    if (entry.updated_at !== seen) return;
+    if (!untouched()) return;
     if (draftFingerprint(fetched.snapshot) !== entry.fingerprint) {
       this.hold(entry, "the draft changed after it was queued; queue it again to send the new version");
       return;
     }
 
+    // Stored as "sending" first (this fails for a process that lost the queue file), then sent.
     this.touch(entry, { status: "sending" });
+    if (!this.ownsLock()) return;
     try {
       await this.mail.sendFetchedDraft(entry.mailbox_uuid, entry.draft_uuid, fetched);
     } catch (error) {

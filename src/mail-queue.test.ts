@@ -79,8 +79,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await Promise.all(open.splice(0).map((q) => q.stop()));
   chmodSync(dir, 0o700);
+  await Promise.all(open.splice(0).map((q) => q.stop()));
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -444,6 +444,46 @@ describe("one owner of the queue file", () => {
     const old = new Date(Date.now() - 5 * MIN);
     utimesSync(`${file}.lock`, old, old);
     expect(second.list().entries).toHaveLength(1);
+  });
+});
+
+describe("a process that lost the queue file", () => {
+  it("sends nothing and writes nothing once another process has taken the file over", async () => {
+    const slow = queue();
+    await slow.add(undefined, "d-1", "2027-01-11T09:00:00+01:00");
+    clock = Date.parse("2027-01-11T08:00:10Z");
+    // While the slow process reads the draft, another one takes the file over.
+    mail.onFetch = () => writeFileSync(`${file}.lock`, "another-process");
+    const before = readFileSync(file, "utf8");
+    await expect(slow.tick()).rejects.toThrow(/no longer owns/);
+    expect(mail.sent).toHaveLength(0);
+    expect(readFileSync(file, "utf8")).toBe(before);
+    mail.onFetch = null;
+    await slow.tick();
+    expect(mail.sent).toHaveLength(0);
+    expect(() => slow.list()).toThrow(/held by another/);
+    expect(() => slow.cancel(JSON.parse(before).entries[0].id)).toThrow(/held by another/);
+  });
+
+  it("lets only one of two processes take a free file", () => {
+    const a = queue();
+    const b = queue();
+    expect(a.list().entries).toHaveLength(0);
+    expect(() => b.list()).toThrow(/held by another/);
+    expect(readFileSync(`${file}.lock`, "utf8")).not.toBe("");
+  });
+
+  it("does not take over a lock that another process took a moment ago", () => {
+    const dead = queue();
+    dead.list();
+    const old = new Date(Date.now() - 5 * MIN);
+    utimesSync(`${file}.lock`, old, old);
+    const second = queue();
+    const third = queue();
+    expect(second.list().entries).toHaveLength(0);
+    // The third process sees a fresh lock of the second one and stays out.
+    expect(() => third.list()).toThrow(/held by another/);
+    expect(() => dead.list()).toThrow(/held by another/);
   });
 });
 
